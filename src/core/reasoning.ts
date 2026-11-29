@@ -43,10 +43,16 @@ function isNonReasoningBlock(reasoning: Reasoning): boolean {
   )
 }
 
-// A single-state reasoning model with reasoning off by default exposes only
-// the "#none" toggle.
+// A single-state reasoning model exposes only the "#none" toggle when
+// reasoning is not mandatory (even if reasoning defaults to on).
 function isSingleStateToggle(reasoning: Reasoning): boolean {
-  return reasoning.mandatory !== true && reasoning.default_enabled === false
+  return (
+    reasoning.mandatory !== true &&
+    (reasoning.default_enabled === false ||
+      reasoning.default_enabled === true ||
+      reasoning.default_effort === "reasoning" ||
+      reasoning.supports_max_tokens === true)
+  )
 }
 
 export function isSelectableDepth(model: ModelEntry, effort: string): boolean {

@@ -27,13 +27,17 @@ const ALLOWLIST = new Set([
   "contextlib",
   "datetime",
   "gzip",
+  "http.client",
   "json",
   "math",
   "os",
   "re",
   "shlex",
+  "shutil",
   "subprocess",
   "sys",
+  "tempfile",
+  "textwrap",
   "time",
   "urllib.error",
   "urllib.parse",
@@ -102,10 +106,10 @@ for node in ast.walk(tree):
         elif attr != "PIPE":
             violations.append(f"line {parent.lineno}: unexpected subprocess.{attr} in paged_stdout")
     elif node.id == "shlex":
-        if func != "resolve_pager":
-            violations.append(f"line {parent.lineno}: shlex.{attr} outside resolve_pager (in {func!r})")
+        if func not in ("resolve_pager", "pager_argv"):
+            violations.append(f"line {parent.lineno}: shlex.{attr} outside resolve_pager/pager_argv (in {func!r})")
         elif attr != "split":
-            violations.append(f"line {parent.lineno}: unexpected shlex.{attr} in resolve_pager")
+            violations.append(f"line {parent.lineno}: unexpected shlex.{attr} in {func}")
     elif node.id == "os":
         if attr in ("system", "popen") or attr.startswith(("exec", "spawn", "posix_spawn")):
             violations.append(f"line {parent.lineno}: forbidden process spawn os.{attr}")
@@ -115,9 +119,9 @@ if popen_calls > 1:
 
 def references_pager(subtree):
     for n in ast.walk(subtree):
-        if isinstance(n, ast.Name) and n.id in ("paged_stdout", "resolve_pager"):
+        if isinstance(n, ast.Name) and n.id in ("paged_stdout", "resolve_pager", "pager_argv"):
             return n.lineno
-        if isinstance(n, ast.Attribute) and n.attr in ("paged_stdout", "resolve_pager"):
+        if isinstance(n, ast.Attribute) and n.attr in ("paged_stdout", "resolve_pager", "pager_argv"):
             return n.lineno
     return None
 
@@ -217,8 +221,28 @@ describe("auditProcessBoundaries", () => {
     "    return 0",
   ].join("\n")
 
-  test("accepts the minimal valid pager-confined layout", async () => {
+  test("accepts the minimal valid pager-confined layout (resolve_pager and pager_argv)", async () => {
     expect(await auditProcessBoundaries(validBase)).toEqual([])
+    const withPagerArgv = [
+      "import os",
+      "import shlex",
+      "import subprocess",
+      "def pager_argv():",
+      "    return shlex.split('less -R')",
+      "def resolve_pager(args):",
+      "    return pager_argv()",
+      "def paged_stdout(argv):",
+      "    return subprocess.Popen(argv, stdin=subprocess.PIPE)",
+      "def build_catalog(args):",
+      "    return {}",
+      "def run(args):",
+      "    if args.catalog:",
+      "        return 0",
+      "    with paged_stdout(resolve_pager(args)):",
+      "        pass",
+      "    return 0",
+    ].join("\n")
+    expect(await auditProcessBoundaries(withPagerArgv)).toEqual([])
   })
 
   test("flags from-imports, aliases, shell=True, non-pager subprocess/shlex, os spawns, and catalog-path pager calls", async () => {
@@ -239,7 +263,7 @@ describe("auditProcessBoundaries", () => {
       await auditProcessBoundaries(
         validBase.replace("return {}", "shlex.split('x')\n    return {}"),
       ),
-    ).toEqual(expect.arrayContaining([expect.stringMatching(/shlex\.split outside resolve_pager/)]))
+    ).toEqual(expect.arrayContaining([expect.stringMatching(/shlex\.split outside resolve_pager\/pager_argv/)]))
     expect(
       await auditProcessBoundaries(validBase.replace("return {}", "os.system('id')\n    return {}")),
     ).toEqual(expect.arrayContaining([expect.stringMatching(/forbidden process spawn os\.system/)]))

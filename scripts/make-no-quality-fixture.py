@@ -86,6 +86,12 @@ def build_no_quality_doc(doc, mc):
         if isinstance(model.get("reasoning"), dict):
             model["reasoning"]["depths"] = []
             model["reasoning"]["aa_unlabeled"] = None
+            if (
+                "preferred_effort" in model["reasoning"]
+                or "effort_basis" in model["reasoning"]
+            ):
+                model["reasoning"]["preferred_effort"] = None
+                model["reasoning"]["effort_basis"] = None
         model["aa"] = {
             "intelligence_index": None,
             "coding_index": None,
@@ -113,6 +119,9 @@ def build_no_quality_doc(doc, mc):
         entry["quality_as_of"] = None
         entry["quality_effort"] = None
         entry["quality_source"] = None
+        if "preferred_effort" in entry or "effort_basis" in entry:
+            entry["preferred_effort"] = None
+            entry["effort_basis"] = None
         if entry["id"] in balanced:
             entry["score"] = balanced[entry["id"]]
     return doc

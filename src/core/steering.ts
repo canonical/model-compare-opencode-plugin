@@ -98,9 +98,50 @@ export function reasoningEffortFor(
   if (pick === undefined || pick.id === null) return null
   if (bodyModel !== undefined && bodyModel !== pick.id) return null
   const entry = models.get(pick.id)
-  const effort = gatewayEffort(entry?.qualityEffort)
-  if (effort === "none" && entry?.reasoning?.mandatory === true) return null
+  const reasoning = entry?.reasoning
+  // An explicitly present `preferred_effort: null` means "do not pin" (never
+  // fall back); only an absent field (pre-update catalog) uses qualityEffort.
+  const hasPreferred = reasoning !== undefined && Object.hasOwn(reasoning, "preferred_effort")
+  const effort = gatewayEffort(hasPreferred ? reasoning.preferred_effort : entry?.qualityEffort)
+  if (effort === "none" && reasoning?.mandatory === true) return null
   return effort
+}
+
+function endpointCapabilityTier(support: boolean | null | undefined): number {
+  if (support === true) return 0
+  if (support === false) return 2
+  return 1
+}
+
+// Reorders `steering.order` softly for effort-bearing requests:
+// confirmed reasoning_effort-capable endpoints first, unknown capability next,
+// confirmed incapable last. Never drops endpoints and never mutates the
+// catalog's Steering object. `mayBeIgnored` is true only when endpoints are
+// known and every endpoint in `order` is confirmed incapable.
+export function reorderSteeringForReasoning(
+  steering: Steering,
+  model: ModelEntry | undefined,
+): { steering: Steering; mayBeIgnored: boolean } {
+  const endpoints = model?.endpoints
+  if (!Array.isArray(endpoints) || endpoints.length === 0) {
+    return {
+      steering: { ...steering, order: [...steering.order] },
+      mayBeIgnored: false,
+    }
+  }
+  const byTag = new Map<string, boolean | null | undefined>()
+  for (const ep of endpoints) {
+    if (ep.tag !== "") byTag.set(ep.tag, ep.supportsReasoningEffort)
+  }
+  const reordered = [...steering.order].sort(
+    (a, b) => endpointCapabilityTier(byTag.get(a)) - endpointCapabilityTier(byTag.get(b)),
+  )
+  const mayBeIgnored =
+    steering.order.length > 0 && steering.order.every((tag) => byTag.get(tag) === false)
+  return {
+    steering: { ...steering, order: reordered },
+    mayBeIgnored,
+  }
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {

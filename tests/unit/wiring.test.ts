@@ -2641,4 +2641,241 @@ describe("commands", () => {
     // the no-data branch must not leak the reportFooter's endpointInfo.
     expect(data).not.toHaveProperty("endpointInfo")
   })
+
+  test("injects unlabeled preferred_effort, reorders provider.order without mutating Steering, and surfaces effortBasis and mayBeIgnored on report RPC", async () => {
+    const unlabeledRaw = {
+      ...raw_,
+      models: [
+        {
+          ...raw_.models[0],
+          quality: 27.8,
+          quality_effort: null,
+          reasoning: {
+            default_effort: "high",
+            supported_efforts: ["max", "high", "low"],
+            default_enabled: true,
+            mandatory: false,
+            supports_max_tokens: null,
+            preferred_effort: "max",
+            effort_basis: "unlabeled",
+            highest_supported: "max",
+            depths: [],
+            aa_unlabeled: { index: 27.8, cost_per_task_usd: 0.58, source: "aa", as_of: "t1" },
+          },
+          steering: {
+            model: raw_.models[0].id,
+            provider: {
+              order: ["incapable/fp8", "unknown/fp8", "capable/fp8"],
+              ignore: ["dropped/fp4"],
+              quantizations: ["fp8"],
+              allow_fallbacks: true,
+            },
+          },
+          endpoints: [
+            { provider_name: "Incapable", tag: "incapable/fp8", quantization: "fp8", supported_parameters: ["tools"] },
+            { provider_name: "Unknown", tag: "unknown/fp8", quantization: "fp8", supported_parameters: null },
+            { provider_name: "Capable", tag: "capable/fp8", quantization: "fp8", supported_parameters: ["tools", "reasoning_effort"] },
+          ],
+          default_precision: "fp8",
+        },
+      ],
+    }
+    const parsed = validateCatalog(unlabeledRaw)
+    if (!parsed.ok) throw new Error(parsed.reason)
+
+    const harness = makeCtx()
+    await writeCachedDoc(harness.ctx.storage, localIdentity(null), {
+      doc: parsed.catalog,
+      acquiredAt: NOW,
+    })
+    await seedPin(harness.ctx.storage, parsed.catalog, "price", {
+      v: 1,
+      id: "acme/alpha",
+      since: NOW,
+    })
+    await wire(harness.ctx, deps(vi.fn(), fakeTimers()))
+    await drain()
+
+    // 1. Default alias request injects max, reorders provider.order, and leaves catalog steering unmutated.
+    const aliasEvent = {
+      sessionID: "s1",
+      agent: "build",
+      model: { providerID: "openrouter", id: "model-compare/price" },
+      kind: "primary",
+      request: new Request("https://openrouter.ai/api/v1/chat/completions", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: "acme/alpha", messages: [] }),
+      }),
+    }
+    await harness.hookCallbacks[1](aliasEvent)
+    const injectedBody = JSON.parse(await (aliasEvent.request as Request).clone().text()) as {
+      reasoning?: unknown
+      provider?: { order: string[] }
+    }
+    expect(injectedBody.reasoning).toEqual({ effort: "max" })
+    expect(injectedBody.provider?.order).toEqual(["capable/fp8", "unknown/fp8", "incapable/fp8"])
+    expect(parsed.catalog.models[0].steering?.order).toEqual([
+      "incapable/fp8",
+      "unknown/fp8",
+      "capable/fp8",
+    ])
+
+    // 2. Explicit #low variant on the same model does NOT reorder provider.order.
+    const explicitEvent = {
+      sessionID: "s2",
+      agent: "build",
+      model: { providerID: "openrouter", id: "model-compare/price", variant: "low" },
+      kind: "primary",
+      request: new Request("https://openrouter.ai/api/v1/chat/completions", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: "acme/alpha", messages: [] }),
+      }),
+    }
+    await harness.hookCallbacks[1](explicitEvent)
+    const explicitBody = JSON.parse(await (explicitEvent.request as Request).text()) as {
+      reasoning?: unknown
+      provider?: { order: string[] }
+    }
+    expect(explicitBody.reasoning).toBeUndefined()
+    expect(explicitBody.provider?.order).toEqual(["incapable/fp8", "unknown/fp8", "capable/fp8"])
+
+    // 3. Response served on Capable propagates effortBasis: "unlabeled" without mayBeIgnored.
+    const respCapable = {
+      sessionID: "s1",
+      agent: "build",
+      model: { providerID: "openrouter", id: "model-compare/price" },
+      kind: "primary",
+      request: aliasEvent.request,
+      response: new Response(
+        'data: {"id":"g1","provider":"Capable","model":"acme/alpha","choices":[]}\n\n',
+        { status: 200 },
+      ),
+    }
+    await harness.hookCallbacks[2](respCapable)
+    await (respCapable.response as Response).text()
+    const reportCapable = (await harness.rpcHandlers.report({ sessionID: "s1" })) as {
+      endpointInfo: unknown
+      entries: Array<Record<string, unknown>>
+    }
+    expect(reportCapable.endpointInfo).toEqual({
+      quantization: { value: "fp8", relation: "default", default: "fp8" },
+      effort: { value: "max", relation: "above-default", default: "high" },
+      effortBasis: "unlabeled",
+    })
+    expect(reportCapable.entries[0]?.effortBasis).toBe("unlabeled")
+    expect(Object.hasOwn(ModelCompare.methods.report.output.properties.endpointInfo.properties, "effortBasis")).toBe(true)
+    expect(Object.hasOwn(ModelCompare.methods.report.output.properties.endpointInfo.properties, "effortMayBeIgnored")).toBe(true)
+
+    // 4. Incapable-only steering flags effortMayBeIgnored: true.
+    const incapableRaw = {
+      ...unlabeledRaw,
+      models: [
+        {
+          ...unlabeledRaw.models[0],
+          steering: {
+            model: raw_.models[0].id,
+            provider: { order: ["google-ai-studio"], ignore: ["dropped/fp4"], allow_fallbacks: false },
+          },
+          endpoints: [
+            {
+              provider_name: "Google",
+              tag: "google-ai-studio",
+              quantization: null,
+              supported_parameters: ["tools"],
+            },
+          ],
+          default_precision: null,
+        },
+      ],
+    }
+    const incapableParsed = validateCatalog(incapableRaw)
+    if (!incapableParsed.ok) throw new Error(incapableParsed.reason)
+    const incHarness = makeCtx()
+    await writeCachedDoc(incHarness.ctx.storage, localIdentity(null), {
+      doc: incapableParsed.catalog,
+      acquiredAt: NOW,
+    })
+    await seedPin(incHarness.ctx.storage, incapableParsed.catalog, "price", {
+      v: 1,
+      id: "acme/alpha",
+      since: NOW,
+    })
+    await wire(incHarness.ctx, deps(vi.fn(), fakeTimers()))
+    await drain()
+
+    const incReq = {
+      sessionID: "s3",
+      agent: "build",
+      model: { providerID: "openrouter", id: "model-compare/price" },
+      kind: "primary",
+      request: new Request("https://openrouter.ai/api/v1/chat/completions", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: "acme/alpha", messages: [] }),
+      }),
+    }
+    await incHarness.hookCallbacks[1](incReq)
+    const incResp = {
+      sessionID: "s3",
+      agent: "build",
+      model: { providerID: "openrouter", id: "model-compare/price" },
+      kind: "primary",
+      request: incReq.request,
+      response: new Response(
+        'data: {"id":"g2","provider":"Google","model":"acme/alpha","choices":[]}\n\n',
+        { status: 200 },
+      ),
+    }
+    await incHarness.hookCallbacks[2](incResp)
+    await (incResp.response as Response).text()
+    const incReport = (await incHarness.rpcHandlers.report({ sessionID: "s3" })) as {
+      endpointInfo: unknown
+    }
+    expect(incReport.endpointInfo).toEqual({
+      quantization: { value: "unknown", relation: "unknown", default: null },
+      effort: { value: "max", relation: "above-default", default: "high" },
+      effortBasis: "unlabeled",
+      effortMayBeIgnored: true,
+    })
+
+    // 5. Responses API per-turn configuration_update override ("low") on an
+    // unlabeled model must not be stamped with effortBasis: "unlabeled".
+    const perTurnReq = {
+      sessionID: "s4",
+      agent: "build",
+      model: { providerID: "openrouter", id: "model-compare/price" },
+      kind: "primary",
+      request: new Request("https://openrouter.ai/api/v1/responses", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          model: "acme/alpha",
+          input: [{ type: "configuration_update", reasoning: { effort: "low" } }],
+        }),
+      }),
+    }
+    await harness.hookCallbacks[1](perTurnReq)
+    const perTurnResp = {
+      sessionID: "s4",
+      agent: "build",
+      model: { providerID: "openrouter", id: "model-compare/price" },
+      kind: "primary",
+      request: perTurnReq.request,
+      response: new Response(
+        'data: {"id":"g3","provider":"Capable","model":"acme/alpha","choices":[]}\n\n',
+        { status: 200 },
+      ),
+    }
+    await harness.hookCallbacks[2](perTurnResp)
+    await (perTurnResp.response as Response).text()
+    const perTurnReport = (await harness.rpcHandlers.report({ sessionID: "s4" })) as {
+      endpointInfo: unknown
+    }
+    expect(perTurnReport.endpointInfo).toEqual({
+      quantization: { value: "fp8", relation: "default", default: "fp8" },
+      effort: { value: "low", relation: "sub-default", default: "high" },
+    })
+  })
 })

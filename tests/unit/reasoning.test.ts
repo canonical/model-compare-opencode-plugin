@@ -102,6 +102,17 @@ describe("isSelectableDepth", () => {
     expect(isSelectableDepth(model({ reasoning: r }), "none")).toBe(true)
   })
 
+  test("a default-on single-state reasoning model also exposes 'none' toggle", () => {
+    const r = reasoning({
+      supported_efforts: [],
+      default_effort: "reasoning",
+      default_enabled: true,
+      mandatory: false,
+      depths: [depth("reasoning", 44), depth("none", 30)],
+    })
+    expect(isSelectableDepth(model({ reasoning: r }), "none")).toBe(true)
+  })
+
   test("mandatory reasoning never exposes 'none', even when expanded supported_efforts lists it", () => {
     const expanded = reasoning({
       supported_efforts: ["max", "xhigh", "high", "medium", "low", "minimal", "none"],

@@ -22,12 +22,19 @@ export type ReasoningDepth = {
 // accepts as a discrete effort (expanded upstream, never null); `depths` is
 // what some source measured (empty when nothing did). The raw flags are kept
 // for provenance and for the single-state/non-reasoning display rules.
+export type EffortBasis = "measured" | "unlabeled"
+
 export type Reasoning = {
   default_effort: string | null
   supported_efforts: string[]
   default_enabled: boolean | null
   mandatory: boolean | null
   supports_max_tokens: boolean | null
+  // Optional canonical target fields (present when emitted by the updated
+  // producer; absent on pre-update catalogs, which fall back to qualityEffort).
+  preferred_effort?: string | null
+  effort_basis?: EffortBasis | null
+  highest_supported?: string | null
   depths: ReasoningDepth[]
 }
 
@@ -56,7 +63,12 @@ export type ModelEntry = {
   // fields the served-endpoint toast reads: the provider display name, the
   // tagged slug, and the endpoint's quantization. Optional for hand-built /
   // legacy projected entries.
-  endpoints?: Array<{ providerName: string; tag: string; quantization: string }>
+  endpoints?: Array<{
+    providerName: string
+    tag: string
+    quantization: string | null
+    supportsReasoningEffort?: boolean | null
+  }>
   // The model's derived default precision (v6 `default_precision`), used to
   // mark an endpoint's quantization as default/sub-default/above-default.
   // Optional for hand-built / legacy projected entries.
@@ -125,6 +137,8 @@ export type LastReply = {
   endpoint: string | null
   steering: SteeringVerdict
   requestedEffort: string | null
+  effortBasis?: EffortBasis | null
+  effortMayBeIgnored?: boolean
 }
 
 // Shared wire projection for the report RPC payload, ReportContext.capture,

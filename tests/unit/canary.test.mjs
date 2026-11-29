@@ -45,6 +45,64 @@ describe("checkCanary", () => {
     expect(checkCanary(doc).reason).toMatch(/model 1 .*scores\.age/)
   })
 
+  test("allows scored quality with null quality_effort when reasoning.aa_unlabeled is present and finite", () => {
+    const doc = fixture()
+    const model = doc.models.find((entry) => entry.quality !== null)
+    expect(model, "the fixture carries a scored model").toBeDefined()
+    model.quality_effort = null
+    model.reasoning.aa_unlabeled = {
+      index: 27.8,
+      cost_per_task_usd: 0.58,
+      source: "aa",
+      as_of: "2026-11-29T00:00:00Z",
+    }
+    expect(checkCanary(doc)).toEqual({ ok: true, models: doc.models.length })
+
+    model.reasoning.aa_unlabeled = { index: "27.8" }
+    expect(checkCanary(doc).ok).toBe(false)
+  })
+
+  test("validates preferred_effort, effort_basis, and highest_supported when present on reasoning", () => {
+    const baseDoc = () => {
+      const d = fixture()
+      const m = d.models.find((entry) => entry.quality !== null && entry.reasoning.supported_efforts.length > 0)
+      m.reasoning.preferred_effort = m.quality_effort
+      m.reasoning.effort_basis = "measured"
+      m.reasoning.highest_supported = m.reasoning.supported_efforts[0]
+      return { d, m }
+    }
+    {
+      const { d } = baseDoc()
+      expect(checkCanary(d)).toEqual({ ok: true, models: d.models.length })
+    }
+    for (const mutate of [
+      (m) => {
+        m.reasoning.preferred_effort = "reasoning"
+      },
+      (m) => {
+        m.reasoning.effort_basis = "guess"
+      },
+      (m) => {
+        m.reasoning.preferred_effort = null
+      },
+      (m) => {
+        m.reasoning.effort_basis = "unlabeled"
+        m.reasoning.preferred_effort = "none"
+      },
+      (m) => {
+        m.reasoning.mandatory = true
+        m.reasoning.highest_supported = "none"
+      },
+      (m) => {
+        delete m.reasoning.highest_supported
+      },
+    ]) {
+      const { d, m } = baseDoc()
+      mutate(m)
+      expect(checkCanary(d).ok).toBe(false)
+    }
+  })
+
   test("fails a scored model without quality_effort (the depth contract)", () => {
     const doc = fixture()
     const model = doc.models.find((entry) => entry.quality !== null)

@@ -14,7 +14,7 @@
 
 import { GATEWAY_EFFORTS } from "./reasoning"
 import { normalizeProvider, providerPart } from "./steering"
-import type { ModelEntry } from "./types"
+import type { EffortBasis, ModelEntry } from "./types"
 
 export type EndpointRelation = "default" | "sub-default" | "above-default" | "mixed" | "unknown"
 
@@ -29,6 +29,8 @@ export type EndpointAttribute = {
 export type EndpointInfo = {
   quantization: EndpointAttribute | null
   effort: EndpointAttribute | null
+  effortBasis?: EffortBasis | null
+  effortMayBeIgnored?: boolean
 }
 
 // The vendor's PRECISION_LADDER (model_compare.py): higher is better. Values
@@ -72,7 +74,7 @@ function quantizationFor(model: ModelEntry, endpoint: string): EndpointAttribute
     (entry) => normalizeProvider(entry.providerName) === served,
   )
   if (matches.length === 0) return null
-  const values = [...new Set(matches.map((entry) => entry.quantization))]
+  const values = [...new Set(matches.map((entry) => entry.quantization ?? "unknown"))]
   const baseline = model.defaultPrecision ?? null
   if (values.length > 1) {
     return { value: values.sort().join("/"), relation: "mixed", default: baseline }
@@ -111,22 +113,61 @@ function effortFor(model: ModelEntry, requested: string | null): EndpointAttribu
   }
 }
 
+function servedEffortMayBeIgnored(
+  model: ModelEntry | undefined,
+  endpoint: string | null,
+  requestedEffort: string | null,
+  steeredMayBeIgnored: boolean | undefined,
+): boolean {
+  if (requestedEffort === null || requestedEffort === "") return false
+  if (endpoint !== null) {
+    const served = normalizeProvider(providerPart(endpoint))
+    if (served !== "") {
+      if (model === undefined) return false
+      const matches = (model.endpoints ?? []).filter(
+        (entry) => normalizeProvider(entry.providerName) === served,
+      )
+      if (matches.length === 0) return false
+      return matches.every((entry) => entry.supportsReasoningEffort === false)
+    }
+  }
+  return steeredMayBeIgnored === true
+}
+
 export function endpointInfoFor(
   model: ModelEntry | undefined,
   endpoint: string | null,
   requestedEffort: string | null,
+  opts?: {
+    effortBasis?: EffortBasis | null
+    effortMayBeIgnored?: boolean
+  },
 ): EndpointInfo {
+  const effortBasis =
+    opts?.effortBasis === "measured" || opts?.effortBasis === "unlabeled" ? opts.effortBasis : undefined
+  const mayBeIgnored = servedEffortMayBeIgnored(
+    model,
+    endpoint,
+    requestedEffort,
+    opts?.effortMayBeIgnored,
+  )
   if (model === undefined) {
+    const effort =
+      requestedEffort !== null && requestedEffort !== ""
+        ? { value: requestedEffort, relation: "unknown" as const, default: null }
+        : null
     return {
       quantization: null,
-      effort:
-        requestedEffort !== null && requestedEffort !== ""
-          ? { value: requestedEffort, relation: "unknown", default: null }
-          : null,
+      effort,
+      ...(effort !== null && effortBasis !== undefined ? { effortBasis } : {}),
+      ...(mayBeIgnored ? { effortMayBeIgnored: true } : {}),
     }
   }
+  const effort = effortFor(model, requestedEffort)
   return {
     quantization: endpoint === null ? null : quantizationFor(model, endpoint),
-    effort: effortFor(model, requestedEffort),
+    effort,
+    ...(effort !== null && effortBasis !== undefined ? { effortBasis } : {}),
+    ...(mayBeIgnored ? { effortMayBeIgnored: true } : {}),
   }
 }

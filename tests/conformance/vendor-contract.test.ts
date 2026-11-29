@@ -10,6 +10,8 @@ import { spawn } from "node:child_process"
 import { readFileSync } from "node:fs"
 import { validateCatalog, validateStoredCatalog } from "../../src/core/catalog"
 import { effectiveWeights, overallScore } from "../../src/core/rank"
+import { reasoningEffortFor } from "../../src/core/steering"
+import { formatReport, reportEntries } from "../../src/opencode/commands"
 import type { Catalog, Priority } from "../../src/core/types"
 import { scriptEnv } from "../../src/sources/local"
 
@@ -17,7 +19,7 @@ type CanaryResult = { ok: true; models: number } | { ok: false; reason: string }
 
 const VENDOR_SCRIPT = "vendor/model_compare.py"
 const UPSTREAM_META = "vendor/UPSTREAM.json"
-// Recorded at v0.7.0 (schema v6); v6 stayed additive through v0.7.10, so
+// Recorded at v0.7.0 (schema v6); v6 stayed additive through v0.7.12, so
 // this remains the contract fixture.
 const TAGGED_FIXTURE = "fixtures/catalog-v0.7.0.json"
 const PRIORITIES: Priority[] = ["balanced", "price", "quality"]
@@ -194,6 +196,7 @@ endpoint_Payloads = {
             "context_length": 1048576,
             "max_completion_tokens": 65536,
             "status": 0,
+            "supported_parameters": ["tools", "tool_choice", "reasoning_effort"],
             "pricing": {
                 "prompt": "0.0000012",
                 "completion": "0.0000048",
@@ -217,6 +220,7 @@ endpoint_Payloads = {
             "context_length": 1048576,
             "max_completion_tokens": 32768,
             "status": 0,
+            "supported_parameters": ["tools", "tool_choice"],
             "pricing": {
                 "prompt": "0.0000008",
                 "completion": "0.0000032",
@@ -231,6 +235,7 @@ endpoint_Payloads = {
             "context_length": 1000000,
             "max_completion_tokens": 16384,
             "status": 0,
+            "supported_parameters": ["tools", "tool_choice", "reasoning_effort"],
             "pricing": {
                 "prompt": "0.0000005",
                 "completion": "0.000002",
@@ -303,7 +308,13 @@ filtered = []
 
 reasoning_by_id = mc.build_reasoning_metadata(models, [])
 candidates, dropped = mc.build_candidates(
-    models, args, discounts, zdr_ids, filtered, reasoning_by_id=reasoning_by_id
+    models,
+    args,
+    discounts,
+    zdr_ids,
+    filtered,
+    zdr_strict_ids=zdr_ids,
+    reasoning_by_id=reasoning_by_id,
 )
 candidates, extra_dropped = mc.apply_endpoint_pricing(candidates, args, filtered)
 dropped.update(extra_dropped)
@@ -344,7 +355,7 @@ doc = mc.build_catalog(
 print(json.dumps(doc))
 `
 
-test("offline build_catalog() with v0.7.3–v0.7.10 features passes validateCatalog, validateStoredCatalog, checkCanary, and score parity", async () => {
+test("offline build_catalog() with v0.7.3–v0.7.12 features passes validateCatalog, validateStoredCatalog, checkCanary, and score parity", async () => {
   const { code, stdout, stderr } = await new Promise<{
     code: number | null
     stdout: string
@@ -370,7 +381,7 @@ test("offline build_catalog() with v0.7.3–v0.7.10 features passes validateCata
   }
   expect(emitted.schema_version).toBe(6)
 
-  // Verify the v0.7.3–v0.7.10 fields were actually produced by the vendored script.
+  // Verify the v0.7.3–v0.7.12 fields were actually produced by the vendored script.
   const scored = emitted.models.find((m) => m.id === "acme/reasoner-pro")
   const unlabeled = emitted.models.find((m) => m.id === "z-ai/glm-unlabeled")
   expect(scored).toBeDefined()
@@ -381,11 +392,17 @@ test("offline build_catalog() with v0.7.3–v0.7.10 features passes validateCata
   expect(scored?.pricing.base.input_cache_read_per_1m).toBeTypeOf("number")
   expect(scored?.pricing.tiers[0].input_cache_read_per_1m).toBeTypeOf("number")
   expect(scored?.reasoning.mandatory).toBe(true)
+  expect(scored?.reasoning.preferred_effort).toBe("max")
+  expect(scored?.reasoning.effort_basis).toBe("measured")
+  expect(scored?.reasoning.highest_supported).toBe("max")
   expect(scored?.reasoning.aa_unlabeled).toBeNull()
   expect(scored?.endpoints[0].max_completion_tokens).toBe(65536)
 
-  expect(unlabeled?.quality).toBeNull()
+  expect(unlabeled?.quality).toBe(44.5)
   expect(unlabeled?.quality_effort).toBeNull()
+  expect(unlabeled?.reasoning.preferred_effort).toBe("high")
+  expect(unlabeled?.reasoning.effort_basis).toBe("unlabeled")
+  expect(unlabeled?.reasoning.highest_supported).toBe("high")
   expect(unlabeled?.pricing.schedule[0].input_cache_read_per_1m).toBeTypeOf("number")
   expect(unlabeled?.reasoning.aa_unlabeled).toEqual({
     index: 44.5,
@@ -408,6 +425,39 @@ test("offline build_catalog() with v0.7.3–v0.7.10 features passes validateCata
   expect("aa_unlabeled" in (checked.catalog.models[1]?.reasoning ?? {})).toBe(false)
   const stored = JSON.parse(JSON.stringify(checked.catalog))
   expect(validateStoredCatalog(stored)).toEqual({ ok: true, catalog: checked.catalog })
+
+  // Parity from emitted catalog through steering, /model-compare text, and reportEntries:
+  const byId = new Map(checked.catalog.models.map((m) => [m.id, m]))
+  expect(
+    reasoningEffortFor(
+      { providerID: "openrouter", id: "model-compare/balanced" },
+      undefined,
+      "acme/reasoner-pro",
+      { balanced: { id: "acme/reasoner-pro", fromFallback: false } },
+      byId,
+    ),
+  ).toBe("max")
+  expect(
+    reasoningEffortFor(
+      { providerID: "openrouter", id: "model-compare/balanced" },
+      undefined,
+      "z-ai/glm-unlabeled",
+      { balanced: { id: "z-ai/glm-unlabeled", fromFallback: false } },
+      byId,
+    ),
+  ).toBe("high")
+
+  const ranks = {
+    balanced: ["acme/reasoner-pro", "z-ai/glm-unlabeled"],
+    price: ["z-ai/glm-unlabeled", "acme/reasoner-pro"],
+    quality: ["acme/reasoner-pro", "z-ai/glm-unlabeled"],
+  }
+  const sourced = { doc: checked.catalog, acquiredAt: Date.now() }
+  expect(formatReport(sourced, ranks)).toContain("z-ai/glm-unlabeled")
+  expect(formatReport(sourced, ranks)).toContain("· high (assumed)")
+  const entries = reportEntries(sourced, ranks)
+  const unlabeledEntry = entries.find((e) => e.id === "z-ai/glm-unlabeled")
+  expect(unlabeledEntry).toMatchObject({ effort: "high", effortBasis: "unlabeled" })
 
   expect(overallMismatches(checked.catalog)).toEqual([])
 })

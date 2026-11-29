@@ -2445,6 +2445,50 @@ describe("the alt+e toast (last reply)", () => {
       { location: { directory: "/repo" } },
     )
   })
+
+  test("alt+e shows (assumed) and may-ignore note when signaled, and ignores untrusted values", async () => {
+    active = await activate()
+    active.state.route = { type: "session", sessionID: "s1" }
+    active.reportPayload.capture = {
+      provider: "openrouter",
+      endpoint: "Google",
+      model: "acme/alpha",
+      steering: "in-order",
+    }
+    active.reportPayload.endpointInfo = {
+      quantization: { value: "unknown", relation: "unknown", default: null },
+      effort: { value: "max", relation: "above-default", default: "high" },
+      effortBasis: "unlabeled",
+      effortMayBeIgnored: true,
+    }
+    await drain()
+
+    await active.command("model-compare.endpoint").run()
+    await drain()
+
+    expect(active.toasts).toEqual([
+      {
+        message:
+          "last response: acme/alpha\nprovider: openrouter\nendpoint: Google\nquantization: unknown\neffort: max (above default high; assumed)\nsteering: in order\nnote: served endpoint may ignore reasoning effort",
+        variant: "success",
+      },
+    ])
+
+    // Bogus effortBasis/effortMayBeIgnored at the trust boundary are stripped cleanly.
+    active.reportPayload.endpointInfo = {
+      quantization: null,
+      effort: { value: "high", relation: "default", default: "high" },
+      effortBasis: "guess\n",
+      effortMayBeIgnored: "yes",
+    }
+    await active.command("model-compare.endpoint").run()
+    await drain()
+    expect(active.toasts[1]).toEqual({
+      message:
+        "last response: acme/alpha\nprovider: openrouter\nendpoint: Google\neffort: high (default)\nsteering: in order",
+      variant: "success",
+    })
+  })
 })
 
 // ---- the report table's columns --------------------------------------------
@@ -2473,6 +2517,65 @@ describe("the report table's columns", () => {
     expect(rowColumns).toBeDefined()
     expect(rowColumns).toContain("high")
     expect(rowColumns).not.toContain("max 56.0")
+  })
+
+  test("unlabeled effort displays ~ marker with legend and binds raw variant", async () => {
+    active = await activate()
+    active.state.route = { type: "session", sessionID: "s1" }
+    active.listenCallbacks[0]({
+      details: {
+        type: "rpc.model-compare.report",
+        location: { directory: "/repo" },
+        data: {
+          sessionID: "s1",
+          age: "1h",
+          entries: [
+            { ...ENTRIES[0], effort: "max", effortBasis: "unlabeled" },
+            { ...ENTRIES[1], effort: "medium", effortBasis: "measured" },
+          ],
+        },
+      },
+    })
+    await drain()
+    const texts = treeTexts(renderDialog(active).tree)
+    const rowColumns = texts.find((text) => text.includes("8.0") && text.includes("$1/$2"))
+    expect(rowColumns).toBeDefined()
+    expect(rowColumns).toContain("max~")
+    expect(strWidth(rowColumns!)).toBeLessThanOrEqual(26)
+    expect(texts).toContain("~ = assumed effort (scored without an effort label)")
+
+    const pick = await modalPick(active)
+    expect(pick).not.toBeNull()
+    pick!.run()
+    await drain()
+    expect(active.session.switchModel).toHaveBeenCalledWith({
+      sessionID: "s1",
+      model: { providerID: "openrouter", id: "acme/alpha", variant: "max" },
+    })
+  })
+
+  test("minimal effort with unlabeled basis keeps its ~ marker without truncation", async () => {
+    active = await activate()
+    active.state.route = { type: "session", sessionID: "s1" }
+    active.listenCallbacks[0]({
+      details: {
+        type: "rpc.model-compare.report",
+        location: { directory: "/repo" },
+        data: {
+          sessionID: "s1",
+          age: "1h",
+          entries: [{ ...ENTRIES[0], effort: "minimal", effortBasis: "unlabeled" }],
+        },
+      },
+    })
+    await drain()
+    const texts = treeTexts(renderDialog(active).tree)
+    const rowColumns = texts.find((text) => text.includes("8.0") && text.includes("$1/$2"))
+    expect(rowColumns).toBeDefined()
+    expect(rowColumns).toContain("minimal~")
+    expect(rowColumns).not.toContain("minima…")
+    expect(strWidth(rowColumns!)).toBeLessThanOrEqual(27)
+    expect(texts).toContain("~ = assumed effort (scored without an effort label)")
   })
 
   test("the header line fits the dialog budget in both layouts", async () => {

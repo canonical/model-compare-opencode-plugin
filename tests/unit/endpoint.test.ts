@@ -251,6 +251,87 @@ describe("endpointInfoFor (the served endpoint's attributes)", () => {
       effort: null,
     })
   })
+
+  test("null endpoint quantization maps to unknown rather than failing", () => {
+    const info = endpointInfoFor(
+      model({
+        endpoints: [
+          {
+            providerName: "Google",
+            tag: "google-ai-studio",
+            quantization: null,
+            supportsReasoningEffort: true,
+          },
+        ],
+        defaultPrecision: null,
+      }),
+      "Google",
+      null,
+    )
+    expect(info.quantization).toEqual({ value: "unknown", relation: "unknown", default: null })
+  })
+
+  test("endpointInfoFor suppresses mayBeIgnored on unknown capability and surfaces it on confirmed-incapable endpoints", () => {
+    const unknownCap = model({
+      endpoints: [
+        {
+          providerName: "Google",
+          tag: "google-ai-studio",
+          quantization: null,
+          supportsReasoningEffort: null,
+        },
+      ],
+      reasoning: {
+        default_effort: "high",
+        supported_efforts: ["max", "high"],
+        default_enabled: true,
+        mandatory: false,
+        supports_max_tokens: null,
+        depths: [],
+      },
+    })
+    const unknownInfo = endpointInfoFor(unknownCap, "Google", "max", {
+      effortBasis: "unlabeled",
+      effortMayBeIgnored: true,
+    })
+    expect(unknownInfo.effortMayBeIgnored).toBeUndefined()
+    expect(unknownInfo.effortBasis).toBe("unlabeled")
+
+    // Unlisted fallback provider (matches.length === 0) with known endpoint name
+    // must also fail open rather than inheriting request-time steered flag.
+    const unlistedFallback = endpointInfoFor(unknownCap, "FallbackProvider", "max", {
+      effortBasis: "unlabeled",
+      effortMayBeIgnored: true,
+    })
+    expect(unlistedFallback.effortMayBeIgnored).toBeUndefined()
+
+    // Only when the served endpoint itself is unknown (endpoint: null) does
+    // request-time effortMayBeIgnored propagate.
+    const unreportedEndpoint = endpointInfoFor(unknownCap, null, "max", {
+      effortBasis: "unlabeled",
+      effortMayBeIgnored: true,
+    })
+    expect(unreportedEndpoint.effortMayBeIgnored).toBe(true)
+
+    const incapable = model({
+      endpoints: [
+        {
+          providerName: "Google",
+          tag: "google-ai-studio",
+          quantization: null,
+          supportsReasoningEffort: false,
+        },
+      ],
+      reasoning: unknownCap.reasoning,
+    })
+    const incapableInfo = endpointInfoFor(incapable, "Google", "max", {
+      effortBasis: "unlabeled",
+    })
+    expect(incapableInfo.effortMayBeIgnored).toBe(true)
+
+    // No effort requested -> never warn even on confirmed incapable endpoint.
+    expect(endpointInfoFor(incapable, "Google", null).effortMayBeIgnored).toBeUndefined()
+  })
 })
 
 describe("requestedEffortOf (the capture's effort)", () => {

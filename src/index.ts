@@ -18,12 +18,21 @@ import { Plugin } from "@opencode/plugin"
 import { parseConfig } from "./config"
 import { pinKey, type Pin } from "./core/pins"
 import { effectiveWeights, rankModels } from "./core/rank"
-import type { CapturePayload, Catalog, LastReply, ModelEntry, Priority, Sourced } from "./core/types"
+import type {
+  CapturePayload,
+  Catalog,
+  EffortBasis,
+  LastReply,
+  ModelEntry,
+  Priority,
+  Sourced,
+} from "./core/types"
 import {
   captureEndpoint,
   injectReasoning,
   injectSteering,
   reasoningEffortFor,
+  reorderSteeringForReasoning,
   requestedEffortOf,
   steeringFor,
 } from "./core/steering"
@@ -369,7 +378,15 @@ export type WireState = {
   registryDisabled: Partial<Record<Priority, boolean>>
   lastReplies: Record<string, LastReply>
   replySeq: Record<string, number>
-  applied: WeakMap<Request, { order: string[] | null; effort: string | null }>
+  applied: WeakMap<
+    Request,
+    {
+      order: string[] | null
+      effort: string | null
+      effortBasis?: EffortBasis | null
+      effortMayBeIgnored?: boolean
+    }
+  >
   cannotSteerToasted: Record<string, boolean>
 }
 
@@ -635,16 +652,6 @@ export async function wire(ctx: PluginCtx, deps: WireDeps = {}): Promise<() => v
         state.sourced.doc.models.map((entry): [string, ModelEntry] => [entry.id, entry]),
       )
       const bodyModel = bodyModelOf(body)
-      const steering = steeringFor(event.model, bodyModel, state.picks, byId)
-      let modified: unknown = body
-      let providerApplied = false
-      if (steering !== null) {
-        const next = injectSteering(modified, steering)
-        if (next !== modified) {
-          modified = next
-          providerApplied = true
-        }
-      }
       const catalogEffort = reasoningEffortFor(
         event.model,
         event.model.variant,
@@ -652,6 +659,7 @@ export async function wire(ctx: PluginCtx, deps: WireDeps = {}): Promise<() => v
         state.picks,
         byId,
       )
+      let modified: unknown = body
       let reasoningApplied = false
       if (catalogEffort !== null) {
         const next = injectReasoning(modified, catalogEffort)
@@ -660,13 +668,47 @@ export async function wire(ctx: PluginCtx, deps: WireDeps = {}): Promise<() => v
           reasoningApplied = true
         }
       }
+      const pick = state.picks[p]
+      const steeredEntry =
+        pick !== undefined &&
+        pick.id !== null &&
+        (bodyModel === undefined || bodyModel === pick.id)
+          ? byId.get(pick.id)
+          : undefined
+      const rawSteering = steeringFor(event.model, bodyModel, state.picks, byId)
+      let steering = rawSteering
+      let reorderedMayBeIgnored = false
+      if (rawSteering !== null && reasoningApplied) {
+        const reordered = reorderSteeringForReasoning(rawSteering, steeredEntry)
+        steering = reordered.steering
+        reorderedMayBeIgnored = reordered.mayBeIgnored
+      }
+      let providerApplied = false
+      if (steering !== null) {
+        const next = injectSteering(modified, steering)
+        if (next !== modified) {
+          modified = next
+          providerApplied = true
+        }
+      }
       const requestedEffort = requestedEffortOf(
         body,
         event.model.variant,
         reasoningApplied ? catalogEffort : null,
       )
+      const effortBasis =
+        reasoningApplied &&
+        requestedEffort === catalogEffort &&
+        steeredEntry?.reasoning?.effort_basis === "unlabeled"
+          ? ("unlabeled" as const)
+          : null
+      const effortMayBeIgnored = providerApplied && reorderedMayBeIgnored
       if (modified === body) {
-        recordApplied(event.request, { order: null, effort: requestedEffort })
+        recordApplied(event.request, {
+          order: null,
+          effort: requestedEffort,
+          ...(effortBasis !== null ? { effortBasis } : {}),
+        })
         return
       }
       const headers = new Headers(request.headers)
@@ -681,6 +723,8 @@ export async function wire(ctx: PluginCtx, deps: WireDeps = {}): Promise<() => v
       recordApplied(event.request, {
         order: providerApplied ? steering!.order : null,
         effort: requestedEffort,
+        ...(effortBasis !== null ? { effortBasis } : {}),
+        ...(effortMayBeIgnored ? { effortMayBeIgnored: true } : {}),
       })
     } catch {
       // Fail open: any error leaves the original request proceeding untouched.
@@ -721,6 +765,8 @@ export async function wire(ctx: PluginCtx, deps: WireDeps = {}): Promise<() => v
           applied !== undefined
             ? applied.effort
             : requestedEffortOf(undefined, event.model.variant, null),
+        ...(applied?.effortBasis === "unlabeled" ? { effortBasis: "unlabeled" } : {}),
+        ...(applied?.effortMayBeIgnored === true ? { effortMayBeIgnored: true } : {}),
       }
 
       const body = response.body
@@ -814,8 +860,17 @@ export async function wire(ctx: PluginCtx, deps: WireDeps = {}): Promise<() => v
           model = findCatalogModel(doc, record.requestedModel)
         }
       }
-      const info = endpointInfoFor(model, record.endpoint, record.requestedEffort)
-      if (info.quantization !== null || info.effort !== null) endpointInfo = info
+      const info = endpointInfoFor(model, record.endpoint, record.requestedEffort, {
+        effortBasis: record.effortBasis,
+        effortMayBeIgnored: record.effortMayBeIgnored,
+      })
+      if (
+        info.quantization !== null ||
+        info.effort !== null ||
+        info.effortMayBeIgnored === true
+      ) {
+        endpointInfo = info
+      }
     }
     const steeringNoteFor =
       state.sourced === null ? null : steeringNote(state.sourced.doc, state.picks, state.enabled)
