@@ -1,6 +1,6 @@
 {
   "repo": "canonical/model-compare",
-  "tag": "v0.7.10",
-  "commit": "70a27144850ea57a6156fc69fec419efba71a71e",
-  "sha256": "3a96c11cc7070a2edc3c45cd3e8b94a1a15e705b009810effa5c8d422427bbbe"
+  "tag": "v0.7.12",
+  "commit": "2a36c2af86bd40ed70d25902a55bd0d2910edb61",
+  "sha256": "b651863f12d4dc1b69a55ebee178a56dde17afb698f34ab1940ace769dc9249e"
 }
