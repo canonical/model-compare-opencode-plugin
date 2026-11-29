@@ -156,6 +156,35 @@ test("scripts/make-no-quality-fixture.py clears populated reasoning.aa_unlabeled
   expect(JSON.parse(stdout)).toEqual([null, null])
 })
 
+test("scripts/make-no-quality-fixture.py clears preferred_effort and effort_basis while keeping highest_supported", () => {
+  const py = [
+    "import importlib.util, json",
+    "spec = importlib.util.spec_from_file_location('mk', 'scripts/make-no-quality-fixture.py')",
+    "mk = importlib.util.module_from_spec(spec)",
+    "spec.loader.exec_module(mk)",
+    "mc = mk.load_vendor()",
+    "with open('fixtures/catalog-v0.7.0.json', encoding='utf-8') as fh:",
+    "    doc = json.load(fh)",
+    "doc['models'] = doc['models'][:1]",
+    "doc['models'][0]['reasoning']['preferred_effort'] = 'max'",
+    "doc['models'][0]['reasoning']['effort_basis'] = 'unlabeled'",
+    "doc['models'][0]['reasoning']['highest_supported'] = 'max'",
+    "doc['schedules'] = doc['schedules'][:1]",
+    "doc['schedules'][0]['preferred_effort'] = 'high'",
+    "doc['schedules'][0]['effort_basis'] = 'measured'",
+    "doc['schedules'][0]['highest_supported'] = 'high'",
+    "out = mk.build_no_quality_doc(doc, mc)",
+    "print(json.dumps([out['models'][0]['reasoning'], out['schedules'][0]]))",
+  ].join("\n")
+  const [reasoningOut, schedOut] = JSON.parse(execFileSync("python3", ["-B", "-c", py], { encoding: "utf8" }))
+  expect(reasoningOut.preferred_effort).toBeNull()
+  expect(reasoningOut.effort_basis).toBeNull()
+  expect(reasoningOut.highest_supported).toBe("max")
+  expect(schedOut.preferred_effort).toBeNull()
+  expect(schedOut.effort_basis).toBeNull()
+  expect(schedOut.highest_supported).toBe("high")
+})
+
 test("rejects an empty document, naming schema_version", () => {
   const result = validateCatalog({})
   expect(result.ok).toBe(false)
@@ -464,8 +493,13 @@ test("projects the per-endpoint list and the default precision", () => {
   expect(result.ok).toBe(true)
   if (!result.ok) return
   expect(result.catalog.models[0].endpoints).toEqual([
-    { providerName: "Novita", tag: "novita/fp8", quantization: "fp8" },
-    { providerName: "OpenInference", tag: "open-inference/fp4", quantization: "fp4" },
+    { providerName: "Novita", tag: "novita/fp8", quantization: "fp8", supportsReasoningEffort: null },
+    {
+      providerName: "OpenInference",
+      tag: "open-inference/fp4",
+      quantization: "fp4",
+      supportsReasoningEffort: null,
+    },
   ])
   expect(result.catalog.models[0].defaultPrecision).toBe("fp8")
   // The raw snake_case keys never survive the projection.
@@ -492,9 +526,104 @@ test("a hostile endpoint list is normalized field-by-field, never passed through
   expect(result.ok).toBe(true)
   if (!result.ok) return
   expect(result.catalog.models[0].endpoints).toEqual([
-    { providerName: "Novita", tag: "", quantization: "fp8" },
+    { providerName: "Novita", tag: "", quantization: "fp8", supportsReasoningEffort: null },
   ])
   expect(result.catalog.models[0].defaultPrecision).toBeNull()
+})
+
+test("projectEndpoints keeps null-quantization endpoints and tri-state capability", () => {
+  const result = validateCatalog({
+    ...doc(),
+    models: [
+      {
+        ...model(),
+        endpoints: [
+          {
+            provider_name: "Google",
+            tag: "google-ai-studio",
+            quantization: null,
+            supported_parameters: ["tools", "reasoning_effort"],
+          },
+          {
+            provider_name: "Other",
+            tag: "other/fp8",
+            quantization: "fp8",
+            supported_parameters: ["tools"],
+          },
+          {
+            provider_name: "Legacy",
+            tag: "legacy/fp8",
+            quantization: "fp8",
+          },
+          {
+            provider_name: "EmptyParam",
+            tag: "empty/fp8",
+            quantization: "fp8",
+            supported_parameters: ["reasoning_effort", ""],
+          },
+        ],
+      },
+    ],
+  })
+  expect(result.ok).toBe(true)
+  if (!result.ok) return
+  expect(result.catalog.models[0].endpoints).toEqual([
+    {
+      providerName: "Google",
+      tag: "google-ai-studio",
+      quantization: null,
+      supportsReasoningEffort: true,
+    },
+    {
+      providerName: "Other",
+      tag: "other/fp8",
+      quantization: "fp8",
+      supportsReasoningEffort: false,
+    },
+    {
+      providerName: "Legacy",
+      tag: "legacy/fp8",
+      quantization: "fp8",
+      supportsReasoningEffort: null,
+    },
+    {
+      providerName: "EmptyParam",
+      tag: "empty/fp8",
+      quantization: "fp8",
+      supportsReasoningEffort: null,
+    },
+  ])
+})
+
+test("projectReasoning preserves absent vs explicit-null preferred_effort", () => {
+  const absent = validateCatalog({
+    ...doc(),
+    models: [{ ...model(), reasoning: reasoning() }],
+  })
+  expect(absent.ok).toBe(true)
+  if (!absent.ok) return
+  expect(Object.hasOwn(absent.catalog.models[0].reasoning ?? {}, "preferred_effort")).toBe(false)
+
+  const explicitNull = validateCatalog({
+    ...doc(),
+    models: [
+      {
+        ...model(),
+        reasoning: {
+          ...reasoning(),
+          preferred_effort: null,
+          effort_basis: null,
+          highest_supported: "max",
+        },
+      },
+    ],
+  })
+  expect(explicitNull.ok).toBe(true)
+  if (!explicitNull.ok) return
+  expect(Object.hasOwn(explicitNull.catalog.models[0].reasoning ?? {}, "preferred_effort")).toBe(true)
+  expect(explicitNull.catalog.models[0].reasoning?.preferred_effort).toBeNull()
+  expect(explicitNull.catalog.models[0].reasoning?.effort_basis).toBeNull()
+  expect(explicitNull.catalog.models[0].reasoning?.highest_supported).toBe("max")
 })
 
 test("a model without endpoints/default_precision projects them as absent/null", () => {
@@ -654,6 +783,49 @@ describe("validateStoredCatalog (F-16)", () => {
           endpoints: [
             { provider_name: "Novita", tag: "novita/fp8", quantization: "fp8" },
             { provider_name: "OpenInference", tag: "open-inference/fp4", quantization: "fp4" },
+          ],
+          default_precision: "fp8",
+        },
+      ],
+    })
+    expect(first.ok).toBe(true)
+    if (!first.ok) return
+    const stored = JSON.parse(JSON.stringify(first.catalog))
+    expect(validateStoredCatalog(stored)).toEqual({ ok: true, catalog: first.catalog })
+  })
+
+  test("round-trips preferred_effort, effort_basis, highest_supported, null quantization, and supportsReasoningEffort", () => {
+    const first = validateCatalog({
+      ...doc(),
+      models: [
+        {
+          ...model(),
+          quality: 27.8,
+          quality_effort: null,
+          reasoning: {
+            ...reasoning(),
+            preferred_effort: "max",
+            effort_basis: "unlabeled",
+            highest_supported: "max",
+          },
+          endpoints: [
+            {
+              provider_name: "Google",
+              tag: "google-ai-studio",
+              quantization: null,
+              supported_parameters: ["reasoning_effort"],
+            },
+            {
+              provider_name: "Novita",
+              tag: "novita/fp8",
+              quantization: "fp8",
+              supported_parameters: ["tools"],
+            },
+            {
+              provider_name: "Legacy",
+              tag: "legacy/fp8",
+              quantization: "fp8",
+            },
           ],
           default_precision: "fp8",
         },

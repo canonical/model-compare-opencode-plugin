@@ -6,13 +6,16 @@ the most capability per dollar today. Data sources:
 
   * OpenRouter public API (/api/v1/models) - catalog, pricing (input and
     output), context window, release date and capabilities.
-  * Artificial Analysis intelligence index - model quality. Primary
-    source: OpenRouter's republished AA benchmarks (data.benchmarks in
-    the frontend models API, exact per-model keys). When a model is not
-    covered there: the AA API v2 (--aa-api-key or the AA_API_KEY
-    environment variable; free key at artificialanalysis.ai), matched by
-    exact slug/name only. Without a key, AA data comes only from
-    OpenRouter. Unmatched models rank on price/context/age.
+  * Artificial Analysis intelligence index - model quality. With a key
+    (--aa-api-key or AA_API_KEY; free at artificialanalysis.ai), the AA
+    v2 API is the primary source. Without one, unkeyed runs hydrate the
+    same depth records from the published model-compare.dev/catalog.json
+    (so the terminal matches the site), then fall back to OpenRouter's
+    republished AA benchmarks for non-reasoning models, then to nothing.
+    A default run also uses a finite AA index measured without an effort
+    label as the last tier (quality_effort: null); an explicit effort never
+    does. Models with no quality record at all rank on price/context/age
+    with quality_score 0; --require-quality drops them instead.
 
 Ranking: every criterion is normalized to [0, 1] and combined with
 priority-dependent weights:
@@ -33,15 +36,23 @@ priority-dependent weights:
   age_score      exponential decay with --recency-half-life (default 120
                  days): the fresher the listing, the better.
 
+Filters: a model needs at least one zero-data-retention (ZDR) endpoint.
+OpenRouter's ZDR list also carries Safety Retention endpoints, which may keep
+prompts and responses to investigate abuse; --safety-retention decides
+whether they count (default: none; google admits them for Google's models
+only, which is what the published tables use; all admits anything listed).
+--no-zdr drops the check entirely.
+
 Examples:
   model_compare.py                          top 5, balanced
   model_compare.py --best                   print only "#1 opencode id" (openrouter/<model>)
-  model_compare.py --priority price --top 3 three cheapest-sensible picks
+  model_compare.py --priority price --top 3  three cheapest-sensible picks
   model_compare.py --discount               only currently-discounted models
   model_compare.py --off-peak               also list scheduled off-peak deals
   model_compare.py --detail simple          fewer columns, friendlier labels
   model_compare.py --bare                   just the table(s): no summary or legend
   model_compare.py --catalog                full catalog (ranked + filtered) as one JSON document
+  model_compare.py --safety-retention google  match the published site's picks
   MODEL=$(model_compare.py --best)          shell integration (opencode --model $MODEL)
 """
 
@@ -49,13 +60,17 @@ from __future__ import annotations
 
 import argparse
 import gzip
+import http.client
 import json
 import math
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
+import tempfile
+import textwrap
 import time
 import urllib.error
 import urllib.parse
@@ -71,6 +86,19 @@ OPENROUTER_DISCOUNTS_URL = (
 # Public per-endpoint list of zero-data-retention endpoints; DESIGN.md
 # ("Zero data retention") describes how its entries are interpreted.
 OPENROUTER_ZDR_URL = "https://openrouter.ai/api/v1/endpoints/zdr"
+# The ZDR list is wider than zero data retention: it also carries endpoints
+# whose provider (or OpenRouter) may keep prompts and responses, flagged or
+# not, solely to detect and investigate abuse ("Safety Retention"). They never
+# train on the data but they do store it, so a guardrail that enforces ZDR
+# only can refuse them. --safety-retention decides whether they count;
+# see DESIGN.md ("Zero data retention") and zdr_eligible.
+SAFETY_RETENTION_MODES = ("none", "google", "all")
+GOOGLE_AUTHOR = "google"
+# Cache key for the parsed ZDR list. v6 carries the retention split and the
+# endpoint policy ({"zdr": [...], "strict": [...], "sr": [...],
+# "endpoints": [[model_id, tag, safety_retention], ...]}); v5 and older lack
+# the endpoint policy, so they may not be read.
+ZDR_CACHE = "openrouter-zdr-v6"
 # Supported V2 free-tier replacement for the retired /api/v2/data/llms/models
 # (legacy endpoints 410 after 2026-11-04; see
 # https://artificialanalysis.ai/data-api/migrate-v2-data).
@@ -102,13 +130,13 @@ REASONING_EFFORT_CHOICES = ("default",) + tuple(reversed(REASONING_GATEWAY_EFFOR
 # unauthenticated downgrade on ranking-critical data; the https direct URL is
 # verified 200 application/json. Do not point this back at github.io.
 QUALITY_CATALOG_URL = "https://model-compare.dev/catalog.json"
-# Cache key for the hydration envelope {"by_id", "generated_at",
-# "schema_version"}. Only usable (non-empty by_id) results are ever written.
-QUALITY_CATALOG_CACHE = "published-catalog"
+# Cache key for the hydration envelope {"by_id", "depths_by_id", "generated_at",
+# "schedules_by_id", "schema_version"}. Only usable results are ever written.
+QUALITY_CATALOG_CACHE = "published-catalog-v2"
 # A published catalog generated more than this many days ago is stale:
 # warn but use -- the records' as_of makes the staleness visible downstream.
 QUALITY_CATALOG_MAX_AGE_DAYS = 14
-VERSION = "0.7.10"
+VERSION = "0.7.12"
 USER_AGENT = f"model-compare/{VERSION} (https://github.com/canonical/model-compare)"
 
 # opencode expects provider-qualified model ids: openrouter/<provider/model>.
@@ -145,11 +173,13 @@ CATALOG_DROP_REASONS = (
     "batch",
     "no discount",
     "not ZDR",
+    "safety retention",
     "modality",
     "tool calling",
     "expired",
     "age",
     "reasoning effort",
+    "no quality",
     "no_baseline_eligible_endpoint",
     "endpoint_fetch_failed",
 )
@@ -191,31 +221,30 @@ QUANTIZATION_ENUM: frozenset[str] = frozenset(PRECISION_LADDER) | {"unknown"}
 
 # Official partner hosts that serve closed labs' models: an endpoint on one
 # of these providers counts as first-party for the eligibility carve-out
-# even though it is not the maker itself. Entries are compared after
-# normalize_provider (casefold + strip non-alphanumerics), so the slugs here
-# are display forms -- "aws-bedrock" and "AWS Bedrock" both hit. Extend only
-# with live-data evidence (e.g. an endpoint tag matching <lab>-official).
+# even though it is not the maker itself. Entries are the stable provider
+# SLUGS -- the first segment of an endpoint's `tag`, which is also the
+# routing identifier used by provider.order/only and the BYOK API -- not
+# display names. A display-name rename ("Amazon Bedrock" -> "AWS Bedrock")
+# cannot break a slug match. Live-verified 2026-11-22 against
+# /api/v1/providers: all four slugs exist. Extend only with live-data
+# evidence.
 FIRST_PARTY_HOSTS = frozenset(
-    {"bedrock", "azure", "vertex", "azure-ai", "google-vertex", "aws-bedrock"}
+    {"amazon-bedrock", "azure", "google-vertex", "claude-on-aws"}
 )
 
-# Explicit first-party alias pairs that normalization alone cannot bridge
-# (design §4.2): makers that self-name differently than their OpenRouter
-# author slug. Key = the exact live provider_name string, value = the
-# author slug the pair is first-party FOR; both sides are compared
-# normalized (case/punctuation variants match), and the alias only fires
-# when the model's author equals the value. Verified against live data
-# 2026-10-20 (task-13-fix-report.md section 8b; endpoints fetched fresh,
-# every endpoint quantization "unknown", status 0):
-#   ("Amazon Bedrock", "amazon")   -- amazon/nova-2-lite-v1, 2 endpoints
-#   ("Google AI Studio", "google") -- google/gemini-2.5-pro-preview, 3 endpoints
-#   ("Mistral", "mistralai")       -- mistralai/mistral-large-4-0, 3 endpoints
+# Explicit first-party alias pairs that a provider slug cannot bridge
+# (design §4.2): makers whose provider slug differs from their OpenRouter
+# author slug. Key = the provider slug (tag prefix), value = the author
+# slug the pair is first-party FOR. The alias only fires when the model's
+# author equals the value. Live-verified 2026-11-22:
+#   google-ai-studio -> google
+#   mistral          -> mistralai
 # Add entries only after the same live verification -- never pin an
-# unverified string.
+# unverified slug.
 FIRST_PARTY_ALIASES: dict[str, str] = {
-    "Amazon Bedrock": "amazon",
-    "Google AI Studio": "google",
-    "Mistral": "mistralai",
+    "google-ai-studio": "google",
+    "mistral": "mistralai",
+    "alibaba": "qwen",
 }
 
 
@@ -242,24 +271,50 @@ def normalize_provider(name: str) -> str:
     return re.sub(r"[^a-z0-9]+", "", (name or "").casefold())
 
 
-def is_first_party(provider_name: str, author: str) -> bool:
+def provider_slug_from_tag(tag: str) -> str:
+    """The stable provider slug from an endpoint tag's first segment.
+
+    The tag is the routing identifier (``amazon-bedrock/eu-west-1``,
+    ``google-vertex/global``, ``anthropic``); its first segment is the
+    provider slug. Returns "" for a missing/empty/non-string tag.
+    """
+    if not isinstance(tag, str):
+        return ""
+    return tag.partition("/")[0].strip()
+
+
+def is_first_party(provider_name: str, author: str, tag: str | None = None) -> bool:
     """True iff the provider is the model's own maker or a partner host.
 
     Criterion 1: the normalized provider name equals the normalized author
-    slug. Criterion 2: it matches a normalized FIRST_PARTY_HOSTS entry, or
-    a FIRST_PARTY_ALIASES key whose value equals the normalized author slug
-    (the §4.2 alias pairs: a maker self-naming differently than its author
-    slug is first-party only for that author). Everything else is
-    third-party.
+    slug. Criterion 2: the endpoint's tag prefix (the stable provider slug)
+    matches a normalized FIRST_PARTY_HOSTS entry, or a FIRST_PARTY_ALIASES
+    key whose value equals the normalized author slug (the §4.2 alias
+    pairs: a maker self-naming differently than its author slug is
+    first-party only for that author).
+
+    The tag prefix is preferred over the display name because it is the
+    routing identifier and survives display-name renames. When ``tag`` is
+    absent only criterion 1 applies: the old display-name host set went
+    stale when live names changed to "Amazon Bedrock" and "Google", so it
+    was removed rather than patched.
     """
     provider = normalize_provider(provider_name)
-    if provider == normalize_provider(author):
-        return True
-    if provider in {normalize_provider(host) for host in FIRST_PARTY_HOSTS}:
-        return True
     author_slug = normalize_provider(author)
+    if provider == author_slug:
+        return True
+    slug = normalize_provider(provider_slug_from_tag(tag or ""))
+    if not slug:
+        return False
+    # The stable tag slug is authoritative: a maker that self-names
+    # differently from its author slug ("Sakana AI" -> "sakana") is still
+    # first-party for its own author.
+    if slug == author_slug:
+        return True
+    if slug in {normalize_provider(host) for host in FIRST_PARTY_HOSTS}:
+        return True
     return any(
-        provider == normalize_provider(alias_provider)
+        slug == normalize_provider(alias_provider)
         and author_slug == normalize_provider(alias_author)
         for alias_provider, alias_author in FIRST_PARTY_ALIASES.items()
     )
@@ -343,7 +398,14 @@ def fetch_json(
             last_exc = exc
             if attempt < retries:
                 time.sleep(1)
-        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+        except (
+            urllib.error.URLError,
+            TimeoutError,
+            OSError,
+            ValueError,
+            EOFError,
+            http.client.HTTPException,
+        ) as exc:
             last_exc = exc
             if attempt < retries:
                 time.sleep(1)
@@ -375,14 +437,28 @@ def save_cache(name: str, payload) -> None:
     path = cache_path(name)
     if not path:
         return
+    tmp_path = None
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp_path = f"{path}.tmp"
-        with open(tmp_path, "w") as fh:
+        # Unique temp file: two concurrent invocations must never write to
+        # the same scratch path and publish each other's half-written JSON.
+        fd, tmp_path = tempfile.mkstemp(
+            prefix=os.path.basename(path) + ".",
+            suffix=".tmp",
+            dir=os.path.dirname(path),
+        )
+        with os.fdopen(fd, "w") as fh:
             json.dump({"fetched_at": time.time(), "payload": payload}, fh)
         os.replace(tmp_path, path)
+        tmp_path = None
     except OSError as exc:
         warn(f"could not write cache: {exc}")
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 
 # ---------------------------------------------------------------------------
@@ -421,7 +497,10 @@ def parse_endpoints(payload) -> list[dict]:
     parse_price) and the raw `overrides` list -- the tiered-pricing
     machinery parses the entries itself. Fields beyond the verified
     per-entry shape are dropped, and the parse keeps `status` as-is (the
-    caller filters).
+    caller filters). It also keeps the endpoint's own capability metadata
+    (`supported_parameters`, `max_prompt_tokens`, `context_length`) so the
+    baseline gate can require the quoted endpoint to support tools and the
+    requested context window, not just the model as a whole.
     """
     # Task 13 lesson: the first unit fixtures fed the models/find shape
     # ({"data": [entry, ...]}) -- a list directly under "data" -- so the
@@ -440,14 +519,27 @@ def parse_endpoints(payload) -> list[dict]:
         max_completion = entry.get("max_completion_tokens")
         if type(max_completion) is not int or max_completion <= 0:
             max_completion = None
+        max_prompt = entry.get("max_prompt_tokens")
+        if type(max_prompt) is not int or max_prompt <= 0:
+            max_prompt = None
+        context_length = entry.get("context_length")
+        if type(context_length) is not int or context_length <= 0:
+            context_length = None
+        params = entry.get("supported_parameters")
+        if not isinstance(params, list) or not all(
+            isinstance(param, str) and param for param in params
+        ):
+            params = None
         endpoints.append(
             {
                 "provider_name": entry.get("provider_name"),
                 "tag": entry.get("tag"),
                 "quantization": entry.get("quantization"),
                 "pricing": {
-                    "prompt": parse_price(raw_pricing.get("prompt")),
-                    "completion": parse_price(raw_pricing.get("completion")),
+                    "prompt": parse_non_negative_price(raw_pricing.get("prompt")),
+                    "completion": parse_non_negative_price(
+                        raw_pricing.get("completion")
+                    ),
                     "input_cache_read": parse_non_negative_price(
                         raw_pricing.get("input_cache_read")
                     ),
@@ -457,10 +549,13 @@ def parse_endpoints(payload) -> list[dict]:
                     "input_cache_write_1h": parse_non_negative_price(
                         raw_pricing.get("input_cache_write_1h")
                     ),
+                    "discount": _parse_discount(raw_pricing.get("discount")),
                     "overrides": raw_pricing.get("overrides"),
                 },
-                "context_length": entry.get("context_length"),
+                "context_length": context_length,
                 "max_completion_tokens": max_completion,
+                "max_prompt_tokens": max_prompt,
+                "supported_parameters": params,
                 "status": entry.get("status"),
                 "service_tier": entry.get("service_tier"),
             }
@@ -470,7 +565,9 @@ def parse_endpoints(payload) -> list[dict]:
 
 def endpoint_cache_name(model_id: str) -> str:
     """The one cache key both the fetch and the stale-annotation read use."""
-    return f"endpoints-v2:{model_id.replace('/', '_')}"
+    # v4 adds pricing.discount (and the non-negative price parse); an older
+    # payload would make DISC blank and --discount drop every cached model.
+    return f"endpoints-v4:{model_id.replace('/', '_')}"
 
 
 def fetch_model_endpoints(model_id: str, args) -> list[dict]:
@@ -484,7 +581,9 @@ def fetch_model_endpoints(model_id: str, args) -> list[dict]:
     cache_name = endpoint_cache_name(model_id)
     if not args.no_cache:
         cached = load_cache(cache_name, args.cache_ttl)
-        if cached:
+        # An empty list is a real cached answer (the model has no live
+        # endpoints); only a missing/corrupt cache entry is None.
+        if cached is not None:
             return cached
     payload = fetch_json(
         OPENROUTER_ENDPOINTS_URL.format(id=model_id), timeout=30, retries=3
@@ -494,24 +593,116 @@ def fetch_model_endpoints(model_id: str, args) -> list[dict]:
     return endpoints
 
 
-def is_variant_endpoint(endpoint) -> bool:
+def is_variant_endpoint(endpoint, zero_price_is_variant: bool = True) -> bool:
     """True iff the endpoint is a :free/:batch variant or entirely free.
 
     Variant iff its slug or tag carries a `:free`/`:batch` marker OR both
     input and output prices are zero. `:batch` is cheaper-but-restricted,
     not zero-priced -- only the marker test catches it. Missing or
     unparseable prices are not zero.
+
+    ``zero_price_is_variant`` is False for a model whose endpoints are all
+    free: the zero-price rule identifies a *variant* of a paid model, and a
+    genuinely free model has no paid sibling to be a variant of. Pass False
+    from the model-aware stages (see model_has_paid_endpoint) so a free
+    model keeps a baseline instead of being dropped as
+    no_baseline_eligible_endpoint. The :free/:batch marker still applies.
     """
     for field in ("slug", "tag"):
         marker = endpoint.get(field)
         if isinstance(marker, str) and (":free" in marker or ":batch" in marker):
             return True
+    if not zero_price_is_variant:
+        return False
     pricing = endpoint.get("pricing")
     prices = pricing if isinstance(pricing, dict) else {}
     return (
         parse_price(prices.get("prompt")) == 0.0
         and parse_price(prices.get("completion")) == 0.0
     )
+
+
+def model_has_paid_endpoint(endpoints) -> bool:
+    """True iff any live endpoint has a positive prompt or completion price.
+
+    The inverse of "the model is genuinely free". A zero-priced endpoint is
+    a variant only when a paid live sibling exists (see is_variant_endpoint);
+    a model with no such endpoint is free and its zero-priced endpoints are
+    real baselines. A non-serving endpoint (status other than 0) cannot be
+    called, so its stale positive price does not make a free model "paid".
+    Missing/unparseable/negative prices are not paid.
+    """
+    for endpoint in endpoints if isinstance(endpoints, list) else []:
+        if not isinstance(endpoint, dict):
+            continue
+        if endpoint.get("status") != 0:
+            continue
+        pricing = endpoint.get("pricing")
+        prices = pricing if isinstance(pricing, dict) else {}
+        for key in ("prompt", "completion"):
+            value = parse_price(prices.get(key))
+            if isinstance(value, float) and value > 0:
+                return True
+    return False
+
+
+# Documented priority-tier labels an endpoint's badge/slug may carry while
+# service_tier names the normalised tier. A suffix that disagrees with the
+# field is a schema anomaly (live: wafer/fast with service_tier null).
+TIER_SUFFIX_TO_SERVICE_TIER = {
+    "flex": "flex",
+    "ultrafast": "ultrafast",
+    "priority": "priority",
+    "fast": "priority",
+    "turbo": "priority",
+    "highspeed": "priority",
+    "prime": "priority",
+}
+
+
+def endpoint_service_tier(endpoint) -> str:
+    """Classify one endpoint's service tier, fail-closed.
+
+    standard | flex | priority | ultrafast | unknown. `service_tier` is the
+    authority (null/"default"/"standard" -> standard; "priority"/"fast" ->
+    priority). The tag/slug suffix is a defensive cross-check: a final path
+    segment naming a documented priority or flex label must agree with the
+    field, else the endpoint is "unknown" and can never be quoted, ordered,
+    or treated as standard. Unknown labels and non-string values fail closed.
+    """
+    raw = endpoint.get("service_tier")
+    if raw is None or raw == "default" or raw == "standard":
+        tier = "standard"
+    elif raw == "flex":
+        tier = "flex"
+    elif raw == "priority" or raw == "fast":
+        tier = "priority"
+    elif raw == "ultrafast":
+        tier = "ultrafast"
+    else:
+        return "unknown"
+    for field in ("tag", "slug"):
+        value = endpoint.get(field)
+        if not isinstance(value, str) or not value:
+            continue
+        expected = TIER_SUFFIX_TO_SERVICE_TIER.get(value.rsplit("/", 1)[-1])
+        if expected is not None and expected != tier:
+            return "unknown"
+    return tier
+
+
+def baseline_tier_allowed(endpoint, args) -> bool:
+    """Tier gate for baseline eligibility (design section 4.3).
+
+    Standard endpoints always pass; Flex passes only with --flex. Priority,
+    ultrafast and unknown never do: they are opt-in tiers that a plain
+    request cannot reach (open-weight priority aside, which this tool
+    deliberately overrides), so quoting them would misstate the default.
+    """
+    tier = endpoint_service_tier(endpoint)
+    if tier == "standard":
+        return True
+    return tier == "flex" and getattr(args, "flex", False)
 
 
 def endpoint_schedule_ok(endpoint, args) -> bool:
@@ -537,14 +728,20 @@ def endpoint_schedule_ok(endpoint, args) -> bool:
 _SCHEDULE_GATE_ARGS = argparse.Namespace(min_context=0, input_share=0.75)
 
 
-def _baseline_universe(endpoints: list[dict], args=None) -> list[dict]:
+def _baseline_universe(
+    endpoints: list[dict], args=None, zero_price_is_variant: bool = True
+) -> list[dict]:
     """The shared derivation universe (design section 4.1).
 
     Live (status == 0), not a variant endpoint (:free/:batch marker or
-    zero-priced), and passing the schedule gate. Schedule-broken endpoints
-    must not pin the default that governs healthy endpoints, same rationale
-    as the variant exclusion. args defaults to the structural stand-in
+    zero-priced), passing the schedule gate, and tier `standard` -- plus
+    `flex` when --flex is set. Schedule-broken endpoints must not pin the
+    default that governs healthy endpoints, same rationale as the variant
+    exclusion; tier endpoints must not either, because precision describes
+    the model's standard offering. args defaults to the structural stand-in
     (see _SCHEDULE_GATE_ARGS); callers with real args pass them.
+    ``zero_price_is_variant`` follows is_variant_endpoint: False for a
+    genuinely free model, so its zero-priced endpoints stay in the universe.
     """
     if args is None:
         args = _SCHEDULE_GATE_ARGS
@@ -552,15 +749,26 @@ def _baseline_universe(endpoints: list[dict], args=None) -> list[dict]:
         endpoint
         for endpoint in endpoints
         if endpoint.get("status") == 0
-        and not is_variant_endpoint(endpoint)
+        and not is_variant_endpoint(endpoint, zero_price_is_variant)
         and endpoint_schedule_ok(endpoint, args)
+        and baseline_tier_allowed(endpoint, args)
+        and _endpoint_capabilities_ok(endpoint, args)
     ]
 
 
-def derive_default_precision(endpoints: list[dict], author: str) -> str | None:
+def derive_default_precision(
+    endpoints: list[dict],
+    author: str,
+    zero_price_is_variant: bool = True,
+    args=None,
+) -> str | None:
     """Derive a model's default precision from its endpoint list (section 4.1).
 
     Universe: live non-variant schedule-passing endpoints (_baseline_universe).
+    It deliberately passes the args-less _SCHEDULE_GATE_ARGS, so the tier
+    filter resolves to standard-only regardless of the caller's --flex:
+    precision is a property of the model's standard offering, never of a
+    service tier.
     Primary rule: the highest-ranked KNOWN quantization among the maker's
     endpoints -- matched by normalized author-slug equality only, so partner
     hosts never pin the maker's default (section 4.2 criterion 2 does not
@@ -576,7 +784,17 @@ def derive_default_precision(endpoints: list[dict], author: str) -> str | None:
     (never first-party -- fail-closed), but still feeds the fallback
     universe.
     """
-    universe = _baseline_universe(endpoints, _SCHEDULE_GATE_ARGS)
+    precision_args = _SCHEDULE_GATE_ARGS
+    if args is not None:
+        # Precision describes the standard offering, so --flex must not
+        # widen this universe; the run's capability floor still applies.
+        precision_args = argparse.Namespace(
+            min_context=getattr(args, "min_context", 0),
+            input_share=getattr(args, "input_share", 0.75),
+            no_require_tools=getattr(args, "no_require_tools", True),
+            flex=False,
+        )
+    universe = _baseline_universe(endpoints, precision_args, zero_price_is_variant)
     maker = normalize_provider(author)
     maker_best = None
     fallback_best = None
@@ -588,32 +806,308 @@ def derive_default_precision(endpoints: list[dict], author: str) -> str | None:
         if fallback_best is None or rank > fallback_best[0]:
             fallback_best = (rank, quantization)
         # Maker matching only: a provider_name that normalizes to nothing
-        # must never match an (equally empty) author slug.
+        # must never match an (equally empty) author slug. The stable tag
+        # slug is checked too, plus the verified alias pairs.
         provider_slug = (
             normalize_provider(endpoint.get("provider_name"))
             if isinstance(endpoint.get("provider_name"), str)
             else ""
         )
-        if (
-            provider_slug
-            and provider_slug == maker
-            and (maker_best is None or rank > maker_best[0])
-        ):
+        tag_slug = normalize_provider(provider_slug_from_tag(endpoint.get("tag") or ""))
+        maker_match = bool(maker) and (
+            (bool(provider_slug) and provider_slug == maker)
+            or (bool(tag_slug) and tag_slug == maker)
+            or any(
+                bool(tag_slug)
+                and tag_slug == normalize_provider(alias_provider)
+                and maker == normalize_provider(alias_author)
+                for alias_provider, alias_author in FIRST_PARTY_ALIASES.items()
+            )
+        )
+        if maker_match and (maker_best is None or rank > maker_best[0]):
             maker_best = (rank, quantization)
     return (maker_best or fallback_best or (None, None))[1]
 
 
-def baseline_eligible(endpoint, default_precision, author, args) -> bool:
+def endpoint_zdr_allowed(endpoint, model_id, author, args, zdr_policy) -> bool:
+    """True iff the endpoint is ZDR-compliant under the run's safety mode.
+
+    ``zdr_policy`` maps ``(model_id, tag)`` to ``{"safety_retention": bool|None}``
+    for the live ZDR-list endpoints. An endpoint absent from the map is not
+    ZDR-compliant (fail closed). A present endpoint is admitted when its
+    ``safety_retention`` is exactly False, or when the mode is "all", or --
+    for "google" only -- when the flag is True and the model's author is
+    Google. A missing/None flag is admitted only under "all"; "none" and
+    "google" require an explicit False (or Google's explicit True).
+    """
+    if not isinstance(model_id, str) or not model_id:
+        return False
+    tag = endpoint.get("tag")
+    if not isinstance(tag, str) or not tag:
+        return False
+    info = zdr_policy.get((model_id, tag))
+    if info is None:
+        return False
+    mode = getattr(args, "safety_retention", "none")
+    if mode == "all":
+        return True
+    flag = info.get("safety_retention")
+    if flag is False:
+        return True
+    if mode == "google" and flag is True:
+        return normalize_provider(author) == GOOGLE_AUTHOR
+    return False
+
+
+def endpoint_zdr_status(model_id, endpoint, zdr_policy) -> str | None:
+    """The quoted endpoint's ZDR-list status, for display only.
+
+    ``None`` means no policy was available. A policy with no entry for the
+    endpoint is ``not-listed``; a listed endpoint with no boolean
+    ``safety_retention`` flag is ``listed-unknown``. This never gates a
+    quote -- endpoint_zdr_allowed owns that decision.
+    """
+    if zdr_policy is None:
+        return None
+    if not isinstance(model_id, str) or not model_id:
+        return "not-listed"
+    tag = endpoint.get("tag")
+    if not isinstance(tag, str) or not tag:
+        return "not-listed"
+    info = zdr_policy.get((model_id, tag))
+    if info is None:
+        return "not-listed"
+    flag = info.get("safety_retention")
+    if flag is True:
+        return "safety-retention"
+    if flag is False:
+        return "strict"
+    return "listed-unknown"
+
+
+def endpoint_policy_allowed(
+    endpoint, model_id, args, endpoint_policy, *, allow_deranked=False
+) -> bool:
+    """True iff the endpoint passes the frontend-reported policy gates.
+
+    ``endpoint_policy`` maps ``(model_id, tag)`` to a dict with
+    ``byok_only``, ``moderation_required``, ``deranked`` and ``training``
+    booleans, projected from the frontend ``models/find`` rows (the only
+    payload that carries these flags). Two lookups happen: the exact
+    endpoint tag, then the provider slug (the tag's first segment), because
+    the frontend reports moderation and training provider-wide while its
+    rows are per region/quantization.
+
+    An endpoint absent from both is allowed: the public endpoint payload
+    does not carry the flags, so an unknown policy must not drop a
+    candidate (fail-open; documented in DESIGN.md). A known endpoint is
+    rejected when:
+
+    * ``training`` is True (from either level) and ``--no-zdr`` is not set
+      -- a provider that trains on prompts is not zero-data-retention,
+      whatever the ZDR list says; ``--no-zdr`` is the explicit opt-out;
+    * ``byok_only`` is True and ``--byok`` is not set -- the endpoint needs
+      the caller's own provider key and is not callable on the shared key.
+      Endpoint-level only: the flag varies per endpoint/variant;
+    * ``moderation_required`` is True (from either level) and
+      ``--no-moderation`` is set -- the caller's privacy policy forbids
+      moderated providers;
+    * ``deranked`` is True and neither ``--include-deranked`` nor
+      ``allow_deranked`` is set -- OpenRouter deprioritises it in default
+      routing, so quoting it would misstate the default route. The
+      ``allow_deranked`` fallback keeps a model callable when every
+      remaining endpoint is deranked. Endpoint-level only.
+
+    None means "no policy available" and disables the gate.
+    """
+    if endpoint_policy is None:
+        return True
+    if not isinstance(model_id, str) or not model_id:
+        return True
+    tag = endpoint.get("tag")
+    if not isinstance(tag, str) or not tag:
+        return True
+    exact = endpoint_policy.get((model_id, tag))
+    provider_tag = provider_slug_from_tag(tag)
+    provider = endpoint_policy.get((base_model_id(model_id), provider_tag))
+    if provider is None:
+        provider = endpoint_policy.get((model_id, provider_tag))
+    if not isinstance(exact, dict) and not isinstance(provider, dict):
+        return True
+
+    def flag(name, *, endpoint_level=False):
+        values = []
+        if isinstance(exact, dict) and isinstance(exact.get(name), bool):
+            values.append(exact[name])
+        if not endpoint_level and isinstance(provider, dict):
+            value = provider.get(name)
+            if isinstance(value, bool):
+                values.append(value)
+        # Fail closed when the two levels disagree: a known True at either
+        # level wins, then a known False, else unknown.
+        if True in values:
+            return True
+        if False in values:
+            return False
+        return None
+
+    if flag("training") is True and not getattr(args, "no_zdr", False):
+        return False
+    if flag("byok_only", endpoint_level=True) is True and not getattr(
+        args, "byok", False
+    ):
+        return False
+    if flag("moderation_required") is True and getattr(args, "no_moderation", False):
+        return False
+    if (
+        flag("deranked", endpoint_level=True) is True
+        and not getattr(args, "include_deranked", False)
+        and not allow_deranked
+    ):
+        return False
+    return True
+
+
+def _endpoint_capabilities_ok(endpoint, args) -> bool:
+    """Whether the endpoint advertises the tools/context the run requires.
+
+    Shared by baseline_eligible and the default-precision universe so a
+    short-context endpoint cannot pin a precision that disqualifies every
+    endpoint the run could actually use. Missing endpoint metadata falls
+    back to the model-level gate (the model already passed it). A present
+    but malformed non-positive context claim is fail-closed; a missing
+    value stays unknown and is allowed.
+    """
+    if not getattr(args, "no_require_tools", True):
+        params = endpoint.get("supported_parameters")
+        if isinstance(params, list) and (
+            "tools" not in params or "tool_choice" not in params
+        ):
+            return False
+    min_context = getattr(args, "min_context", 0)
+    if min_context > 0:
+        limit = endpoint.get("max_prompt_tokens")
+        if not isinstance(limit, int) or limit <= 0:
+            limit = endpoint.get("context_length")
+        if isinstance(limit, int) and limit <= 0:
+            return False
+        if isinstance(limit, int) and limit < min_context:
+            return False
+    return True
+
+
+def baseline_rejection_reason(
+    endpoint,
+    default_precision,
+    author,
+    args,
+    *,
+    model_id=None,
+    zdr_policy=None,
+    endpoint_policy=None,
+    zero_price_is_variant: bool = True,
+    allow_deranked: bool = False,
+) -> str | None:
+    """Why baseline_eligible rejects an endpoint; None when it is eligible.
+
+    The reason names the FIRST failing gate, in gate order. Annotations use
+    it to keep policy/ZDR/capability exclusions out of the quantization-risk
+    universe: only ``"quantization"`` and ``"schedule"`` are quantization-
+    landscape findings.
+    """
+    tag = endpoint.get("tag")
+    if not isinstance(tag, str) or not tag:
+        return "tag"
+    if not baseline_tier_allowed(endpoint, args):
+        return "tier"
+    if endpoint.get("status") != 0:
+        return "not_live"
+    if is_variant_endpoint(endpoint, zero_price_is_variant):
+        return "variant"
+    if not endpoint_schedule_ok(endpoint, args):
+        return "schedule"
+    if not _endpoint_capabilities_ok(endpoint, args):
+        return "capabilities"
+    if (
+        not getattr(args, "no_zdr", False)
+        and zdr_policy is not None
+        and not endpoint_zdr_allowed(endpoint, model_id, author, args, zdr_policy)
+    ):
+        return "zdr"
+    if endpoint_policy is not None and not endpoint_policy_allowed(
+        endpoint, model_id, args, endpoint_policy, allow_deranked=allow_deranked
+    ):
+        return "policy"
+    quantization = endpoint.get("quantization")
+    if isinstance(quantization, str) and quantization in PRECISION_LADDER:
+        # Known quantization: the rank branch, provider-blind.
+        if default_precision is None:
+            return "quantization"
+        return (
+            None
+            if PRECISION_LADDER[quantization] >= PRECISION_LADDER[default_precision]
+            else "quantization"
+        )
+    # Unverifiable: the carve-out applies to "unknown" and null only --
+    # an unrecognized string fails closed. A provider_name that normalizes
+    # to nothing is never first-party (fail-closed; the literal
+    # is_first_party("", "") iff is guarded out here).
+    provider_name = endpoint.get("provider_name")
+    provider_slug = (
+        normalize_provider(provider_name) if isinstance(provider_name, str) else ""
+    )
+    if (
+        (quantization is None or quantization == "unknown")
+        and bool(provider_slug)
+        and is_first_party(provider_name, author, tag=tag)
+    ):
+        return None
+    return "quantization"
+
+
+def baseline_eligible(
+    endpoint,
+    default_precision,
+    author,
+    args,
+    *,
+    model_id=None,
+    zdr_policy=None,
+    endpoint_policy=None,
+    zero_price_is_variant: bool = True,
+    allow_deranked: bool = False,
+) -> bool:
     """Baseline-eligibility rule (design section 4.3, fail-closed).
 
-    True iff the endpoint is live (status == 0), not a variant, passes the
-    schedule gate, and then either:
+    True iff the endpoint's tier passes the gate (standard always; flex
+    only with --flex; priority/ultrafast/unknown never), it is live
+    (status == 0), not a variant, passes the schedule gate, advertises the
+    capabilities the run requires (tool calling unless --no-require-tools;
+    enough prompt context when --min-context is above zero), is ZDR-compliant
+    when a ZDR policy is supplied (``model_id`` + ``zdr_policy``; see
+    endpoint_zdr_allowed), passes the frontend-reported endpoint policy when
+    supplied (``endpoint_policy``; see endpoint_policy_allowed), and then
+    either:
 
     * its quantization is a known ladder label with rank >=
       rank(default_precision) -- provider-blind (default_routing considers
       every endpoint OpenRouter may send traffic to), or
     * its quantization is "unknown" or null AND the endpoint is first-party
       (the D3 carve-out: the maker or a partner host).
+
+    The capability checks use the endpoint's own metadata when the API
+    supplies it. A missing ``supported_parameters`` list falls back to the
+    model-level gate (the model already passed build_candidates' tool
+    filter); a present list without "tools"/"tool_choice" rejects the
+    endpoint. The context check uses ``max_prompt_tokens`` when present,
+    else ``context_length``; an endpoint that advertises less than
+    ``--min-context`` cannot serve the requested prompt and is rejected.
+    Unknown context metadata is allowed: the model-level filter already
+    established the catalog window.
+
+    ``zero_price_is_variant`` is False for a genuinely free model, so its
+    zero-priced endpoints are not treated as variants (see
+    is_variant_endpoint).
 
     When default_precision is None (all-unknown model) the rank comparison is
     meaningless -- only the carve-out applies. A provider_name that is
@@ -623,31 +1117,26 @@ def baseline_eligible(endpoint, default_precision, author, args) -> bool:
     schema anomaly: no rank comparison and no carve-out -- fail-closed
     (fleet-wide new-label drift is what the publish drop-rate gate exists
     to catch).
+
+    ``zdr_policy`` is None when the caller has no endpoint policy (for
+    example a --no-zdr run or a unit test that does not exercise the ZDR
+    join); the endpoint-level ZDR gate is then skipped. Production passes
+    the policy from fetch_openrouter_frontend's FrontendResult.
+    ``endpoint_policy`` is likewise optional; see endpoint_policy_allowed.
     """
-    if (
-        endpoint.get("status") != 0
-        or is_variant_endpoint(endpoint)
-        or not endpoint_schedule_ok(endpoint, args)
-    ):
-        return False
-    quantization = endpoint.get("quantization")
-    if isinstance(quantization, str) and quantization in PRECISION_LADDER:
-        # Known quantization: the rank branch, provider-blind.
-        if default_precision is None:
-            return False
-        return PRECISION_LADDER[quantization] >= PRECISION_LADDER[default_precision]
-    # Unverifiable: the carve-out applies to "unknown" and null only --
-    # an unrecognized string fails closed. A provider_name that normalizes
-    # to nothing is never first-party (fail-closed; the literal
-    # is_first_party("", "") iff is guarded out here).
-    provider_name = endpoint.get("provider_name")
-    provider_slug = (
-        normalize_provider(provider_name) if isinstance(provider_name, str) else ""
-    )
     return (
-        (quantization is None or quantization == "unknown")
-        and bool(provider_slug)
-        and is_first_party(provider_name, author)
+        baseline_rejection_reason(
+            endpoint,
+            default_precision,
+            author,
+            args,
+            model_id=model_id,
+            zdr_policy=zdr_policy,
+            endpoint_policy=endpoint_policy,
+            zero_price_is_variant=zero_price_is_variant,
+            allow_deranked=allow_deranked,
+        )
+        is None
     )
 
 
@@ -662,6 +1151,17 @@ def pick_baseline(
     still tied -- first in list order (deterministic; Python's sort is
     stable and the endpoints list order is the API's). Returns None when no
     eligible endpoint has a usable price (the caller owns the drop).
+
+    With --flex, the cheapest PUBLISHABLE eligible Flex endpoint wins even
+    when a standard endpoint is cheaper: the caller explicitly asked for the
+    Flex tier, and the quote must match the endpoint steering.order[0]
+    pins. Publishable means the effective and base prices are all finite
+    floats -- the same bar apply_endpoint_pricing enforces before it mutates
+    a candidate, so an endpoint that only resolves a tier price over a null
+    base can never be selected and then dropped while a usable alternative
+    exists. Publishable-first therefore applies in both modes; only when no
+    eligible endpoint is publishable does the pre-existing cheapest-eligible
+    rule (and its drop path) apply.
     """
     candidates = []
     for endpoint, eligible in zip(endpoints, eligible_flags):
@@ -674,12 +1174,18 @@ def pick_baseline(
         if (
             price_in is None
             or price_out is None
+            or price_in < 0
+            or price_out < 0
             or not math.isfinite(price_in)
             or not math.isfinite(price_out)
         ):
             continue  # unpriceable: no executable blended price
         blended = args.input_share * price_in + (1 - args.input_share) * price_out
         provider_name = endpoint.get("provider_name")
+        publishable = all(
+            isinstance(eff[key], float) and math.isfinite(eff[key])
+            for key in ("price_in", "price_out", "base_price_in", "base_price_out")
+        )
         candidates.append(
             (
                 blended,
@@ -688,10 +1194,31 @@ def pick_baseline(
                 else "",
                 endpoint.get("tag") or "",
                 endpoint,
+                endpoint_service_tier(endpoint),
+                publishable,
             )
         )
     if not candidates:
         return None
+    if getattr(args, "flex", False):
+        # Flex-first: a publishable eligible Flex endpoint wins even when a
+        # standard endpoint is cheaper.
+        flex_candidates = [
+            candidate
+            for candidate in candidates
+            if candidate[4] == "flex" and candidate[5]
+        ]
+        if flex_candidates:
+            return min(flex_candidates, key=lambda candidate: candidate[:3])[3]
+    # Prefer an endpoint the pricing stage can actually publish: a finite
+    # blended price over a null base would drop the model in
+    # apply_endpoint_pricing even when a usable endpoint exists. This
+    # applies in both modes, so build_steering's order[0] always matches the
+    # baseline; only when nothing is publishable does the generic
+    # cheapest-eligible rule preserve the pre-existing drop path.
+    publishable_candidates = [candidate for candidate in candidates if candidate[5]]
+    if publishable_candidates:
+        return min(publishable_candidates, key=lambda candidate: candidate[:3])[3]
     return min(candidates, key=lambda candidate: candidate[:3])[3]
 
 
@@ -710,12 +1237,14 @@ def _blended_price(endpoint, args) -> float | None:
     if (
         price_in is None
         or price_out is None
+        or price_in < 0
+        or price_out < 0
         or not math.isfinite(price_in)
         or not math.isfinite(price_out)
     ):
         return None
     blended = args.input_share * price_in + (1 - args.input_share) * price_out
-    return blended if math.isfinite(blended) else None
+    return blended if math.isfinite(blended) and blended >= 0 else None
 
 
 def _flag_list(endpoints: list[dict], eligible_flags: list[bool]):
@@ -733,25 +1262,66 @@ def _flag_list(endpoints: list[dict], eligible_flags: list[bool]):
     return zip(endpoints, eligible_flags, strict=True)
 
 
-def NON_ELIGIBLE_UNIVERSE(endpoints: list[dict], eligible_flags: list[bool]) -> list:
+def _base_priceable(endpoint, args) -> bool:
+    """True iff the endpoint's base prices are finite floats.
+
+    The second half of the publishable bar (pick_baseline, apply_endpoint_pricing):
+    a tier price may resolve over a null base, and an endpoint in that state
+    cannot be quoted or ranked ahead of one that can.
+    """
+    eff = effective_pricing(endpoint.get("pricing"), args.min_context, args.input_share)
+    return all(
+        isinstance(eff[key], float) and math.isfinite(eff[key]) and eff[key] >= 0
+        for key in ("base_price_in", "base_price_out")
+    )
+
+
+def NON_ELIGIBLE_UNIVERSE(
+    endpoints: list[dict],
+    eligible_flags: list[bool],
+    zero_price_is_variant: bool = True,
+    rejection_reasons: list[str | None] | None = None,
+) -> list:
     """The shared annotations universe (design section 4.6).
 
-    Live (status == 0), non-variant endpoints that are NOT baseline-eligible:
-    sub-default known quantization, third-party unknown/null quantization, or
-    schedule-gate-failed. All annotations derive from this one universe.
-    Eligibility comes from the parallel eligible_flags list (the
-    baseline_eligible verdicts); variants and non-live endpoints are excluded
-    even though they too are not eligible -- unlike the steering `ignore`
-    list, which includes live variants (section 4.7).
+    Live (status == 0), non-variant, standard-tier endpoints that are NOT
+    baseline-eligible: sub-default known quantization, third-party
+    unknown/null quantization, or schedule-gate-failed. All annotations
+    derive from this one universe. Eligibility comes from the parallel
+    eligible_flags list (the baseline_eligible verdicts); variants and
+    non-live endpoints are excluded even though they too are not eligible --
+    unlike the steering `ignore` list, which includes live variants (section
+    4.7). Tier endpoints (flex, priority, ultrafast, unknown) are excluded in
+    both modes: annotations describe the standard-tier quantization
+    landscape, not a different product. ``zero_price_is_variant`` follows
+    is_variant_endpoint: False for a genuinely free model.
 
-    Raises ValueError when eligible_flags does not match endpoints in length.
+    When ``rejection_reasons`` is supplied, only quantization- and
+    schedule-caused rejections enter the universe; ZDR, policy, tier,
+    capability and variant failures are not part of the quantization
+    landscape and must not drive the risk badge.
+
+    Raises ValueError when either parallel list does not match endpoints in
+    length.
     """
+    if rejection_reasons is not None and len(rejection_reasons) != len(endpoints):
+        raise ValueError(
+            "rejection_reasons must be a parallel list to endpoints: "
+            f"{len(endpoints)} endpoints, {len(rejection_reasons)} reasons"
+        )
     return [
         endpoint
-        for endpoint, eligible in _flag_list(endpoints, eligible_flags)
+        for index, (endpoint, eligible) in enumerate(
+            _flag_list(endpoints, eligible_flags)
+        )
         if endpoint.get("status") == 0
-        and not is_variant_endpoint(endpoint)
+        and not is_variant_endpoint(endpoint, zero_price_is_variant)
+        and endpoint_service_tier(endpoint) == "standard"
         and not eligible
+        and (
+            rejection_reasons is None
+            or rejection_reasons[index] in {"quantization", "schedule"}
+        )
     ]
 
 
@@ -761,6 +1331,14 @@ def build_annotations(
     baseline,
     catalog_context,
     args,
+    *,
+    zero_price_is_variant: bool = True,
+    default_precision: str | None = None,
+    author: str | None = None,
+    model_id: str | None = None,
+    zdr_policy=None,
+    endpoint_policy=None,
+    allow_deranked: bool = False,
 ) -> dict:
     """Per-model endpoint annotations (design section 4.6).
 
@@ -771,6 +1349,8 @@ def build_annotations(
     * price_spread: cheapest non-eligible blended price divided by the
       cheapest eligible blended price, both blended with the args'
       min_context and input_share (the shared --input-share convention).
+      Both sides are restricted to tier `standard`, so a Flex, priority,
+      ultrafast or unknown endpoint can never move the ratio.
       None when the universe is empty -- generalized to None when either
       side has no priceable member at all -- and None when either cheapest
       price is 0 (zero-priced endpoints are variants by definition, so the
@@ -796,8 +1376,32 @@ def build_annotations(
       False: the caveat marks a positive finding, never missing data.
 
     Raises ValueError when eligible_flags does not match endpoints in length.
+
+    Direct callers must pass the same ``default_precision``, ``author``,
+    ``zdr_policy`` and ``endpoint_policy`` used to build ``eligible_flags``;
+    omitting them classifies rejections against the smaller universe and can
+    mislabel policy failures as quantization. The production call sites do.
     """
-    universe = NON_ELIGIBLE_UNIVERSE(endpoints, eligible_flags)
+    rejection_reasons = [
+        baseline_rejection_reason(
+            endpoint,
+            default_precision,
+            author or "",
+            args,
+            model_id=model_id,
+            zdr_policy=zdr_policy,
+            endpoint_policy=endpoint_policy,
+            zero_price_is_variant=zero_price_is_variant,
+            allow_deranked=allow_deranked,
+        )
+        for endpoint in endpoints
+    ]
+    universe = NON_ELIGIBLE_UNIVERSE(
+        endpoints,
+        eligible_flags,
+        zero_price_is_variant,
+        rejection_reasons=rejection_reasons,
+    )
 
     universe_prices = []
     for endpoint in universe:
@@ -806,7 +1410,7 @@ def build_annotations(
             universe_prices.append(price)
     eligible_prices = []
     for endpoint, eligible in _flag_list(endpoints, eligible_flags):
-        if not eligible:
+        if not eligible or endpoint_service_tier(endpoint) != "standard":
             continue
         price = _blended_price(endpoint, args)
         if price is not None:
@@ -849,7 +1453,7 @@ def build_annotations(
         non_eligible_weight += 1.0 / (price * price)
     eligible_weight = 0.0
     for endpoint, eligible in _flag_list(endpoints, eligible_flags):
-        if not eligible:
+        if not eligible or endpoint_service_tier(endpoint) != "standard":
             continue
         price = _blended_price(endpoint, args)
         if price is None or price <= 0:
@@ -878,24 +1482,32 @@ def build_steering(
     eligible_flags: list[bool],
     default_precision: str | None,
     args,
+    *,
+    zero_price_is_variant: bool = True,
 ) -> dict:
     """OpenRouter provider steering object (design section 4.7).
 
     {"model": model_id, "provider": {"order": [...], "ignore": [...],
     "quantizations": [...], "allow_fallbacks": True}}.
 
-    * order: tags of the baseline-eligible endpoints, cheapest blended first
-      (blended price asc, ties broken by (normalized provider name, tag) --
-      the same comparator as pick_baseline, stable so the final tie is list
-      order). Eligible endpoints whose blended price is unpriceable cannot
-      be price-ranked; they are appended after the ranked ones (still
-      (provider, tag)-ordered) so every eligible endpoint keeps a place --
-      ranked last, never silently left to default priority.
-    * ignore: tags of EVERY live endpoint that is not baseline-eligible --
+    * order: tags of the baseline-eligible endpoints, grouped Flex-first
+      under --flex, each group cheapest blended first (blended price asc,
+      ties broken by (normalized provider name, tag) -- the same comparator
+      as pick_baseline, stable so the final tie is list order). Only
+      priceable endpoints join the ranked groups; eligible endpoints whose
+      blended price or base prices are unusable are appended after every
+      publishable one (still (provider, tag)-ordered) so every eligible
+      endpoint keeps a place. Under --flex the Flex group leads, so
+      order[0] is exactly pick_baseline's choice; without it the group is
+      empty (Flex is not eligible).
+    * ignore: tags of EVERY live endpoint that is not in `order` --
       sub-default quantization, third-party unknown/null, schedule-gate-
-      failed AND variants (variants are live but not eligible; the universal
-      quantifier includes them). Non-live (status != 0) endpoints are never
-      listed. List order (the API's).
+      failed, live variants (variants are live but not eligible), and every
+      tier endpoint outside `order` (Flex without --flex, priority,
+      ultrafast, unknown). Non-live (status != 0) endpoints are never
+      listed. There is no exemption: `order` is always emitted and
+      allow_fallbacks is true, so an endpoint in neither list would be an
+      unlisted billed fallback at its tier rate. List order (the API's).
     * quantizations: sorted KNOWN quantizations (PRECISION_LADDER labels)
       with rank >= rank(default_precision) among live non-variant endpoints,
       deduplicated -- no schedule or eligibility filter. OMITTED from the
@@ -911,12 +1523,10 @@ def build_steering(
 
     Raises ValueError when eligible_flags does not match endpoints in length.
     """
-    ignore = []
-    ranked = []  # (blended, normalized provider name, tag) -- pick_baseline order
-    unranked = []  # (normalized provider name, tag) -- eligible but unpriceable
+    ranked_flex = []  # (blended, normalized provider, tag, endpoint)
+    ranked_standard = []  # (blended, normalized provider, tag, endpoint)
+    unranked = []  # (normalized provider, tag, endpoint) -- eligible, unpublished
     for endpoint, eligible in _flag_list(endpoints, eligible_flags):
-        if endpoint.get("status") == 0 and not eligible:
-            ignore.append(endpoint.get("tag") or "")
         if not eligible:
             continue
         provider_name = endpoint.get("provider_name")
@@ -924,20 +1534,57 @@ def build_steering(
             normalize_provider(provider_name) if isinstance(provider_name, str) else ""
         )
         tag = endpoint.get("tag") or ""
+        if not tag:
+            # An empty routing tag cannot be expressed in provider.order or
+            # provider.ignore; baseline_eligible rejects these endpoints, so
+            # this is defensive for direct callers.
+            continue
         price = _blended_price(endpoint, args)
-        if price is None:
-            unranked.append((provider_key, tag))
+        if price is None or not _base_priceable(endpoint, args):
+            unranked.append((provider_key, tag, endpoint))
+        elif endpoint_service_tier(endpoint) == "flex":
+            ranked_flex.append((price, provider_key, tag, endpoint))
         else:
-            ranked.append((price, provider_key, tag))
-    ranked.sort()  # stable: the final tie is list order, as in pick_baseline
-    order = [tag for _, _, tag in ranked] + [tag for _, tag in sorted(unranked)]
+            ranked_standard.append((price, provider_key, tag, endpoint))
+    ranked_flex.sort(key=lambda row: row[:3])  # stable: final tie is list order
+    ranked_standard.sort(key=lambda row: row[:3])
+    unranked.sort(key=lambda row: row[:2])
+    order = (
+        [row[2] for row in ranked_flex]
+        + [row[2] for row in ranked_standard]
+        + [tag for _, tag, _ in unranked]
+    )
+    ordered_endpoints = (
+        [row[3] for row in ranked_flex]
+        + [row[3] for row in ranked_standard]
+        + [endpoint for _, _, endpoint in unranked]
+    )
+    ordered_ids = {id(endpoint) for endpoint in ordered_endpoints}
+    ignore = [
+        endpoint.get("tag")
+        for endpoint in endpoints
+        if endpoint.get("status") == 0
+        and endpoint.get("tag")
+        and id(endpoint) not in ordered_ids
+    ]
 
     provider = {"order": order, "ignore": ignore}
-    if default_precision is not None:
+    # An unknown-quantization endpoint in `order` makes a quantizations
+    # allow-list unsafe: OpenRouter would reject the very fallback we just
+    # asked it to use. order/ignore already enumerate every live endpoint,
+    # so omit the redundant allow-list in that case.
+    order_has_unknown_quant = any(
+        not isinstance(endpoint.get("quantization"), str)
+        or endpoint.get("quantization") not in PRECISION_LADDER
+        for endpoint in ordered_endpoints
+    )
+    if default_precision is not None and not order_has_unknown_quant:
         default_rank = PRECISION_LADDER[default_precision]
         quants = set()
         for endpoint in endpoints:
-            if endpoint.get("status") != 0 or is_variant_endpoint(endpoint):
+            if endpoint.get("status") != 0 or is_variant_endpoint(
+                endpoint, zero_price_is_variant
+            ):
                 continue
             quantization = endpoint.get("quantization")
             if (
@@ -952,15 +1599,19 @@ def build_steering(
     return {"model": model_id, "provider": provider}
 
 
-def _stale_filtered_annotations(model_id, catalog_context, args):
+def _stale_filtered_annotations(
+    model_id, catalog_context, args, *, zdr_policy=None, endpoint_policy=None
+):
     """Annotations for a dropped model's filtered entry, or None.
 
     Built from the model's last cached endpoint list (load_cache_expired --
     TTL ignored), never from a fresh fetch: the model is out of the ranking,
     so the block is marked "stale": True for display in the filtered section
     only (design section 4.9). Same builders as the live stage: eligibility
-    and baseline are re-derived from the cached list, so the shape matches a
-    ranked candidate's annotations. A model whose cache holds no endpoint
+    and baseline are re-derived from the cached list with the same endpoint
+    policies the live stage used, so the shape matches a ranked candidate's
+    annotations and a model dropped by a policy gate does not display a
+    baseline the run would reject. A model whose cache holds no endpoint
     list at all yields None (the entry carries the drop reason alone).
     """
     cached = load_cache_expired(endpoint_cache_name(model_id))
@@ -968,14 +1619,38 @@ def _stale_filtered_annotations(model_id, catalog_context, args):
         return None
     author = model_id.partition("/")[0]
     try:
-        default_precision = derive_default_precision(cached, author)
+        zero_price_is_variant = model_has_paid_endpoint(cached)
+        default_precision = derive_default_precision(
+            cached, author, zero_price_is_variant, args=args
+        )
         eligible_flags = [
-            baseline_eligible(endpoint, default_precision, author, args)
+            baseline_eligible(
+                endpoint,
+                default_precision,
+                author,
+                args,
+                model_id=model_id,
+                zdr_policy=zdr_policy,
+                endpoint_policy=endpoint_policy,
+                zero_price_is_variant=zero_price_is_variant,
+                allow_deranked=True,
+            )
             for endpoint in cached
         ]
         baseline = pick_baseline(cached, eligible_flags, args)
         annotations = build_annotations(
-            cached, eligible_flags, baseline, catalog_context, args
+            cached,
+            eligible_flags,
+            baseline,
+            catalog_context,
+            args,
+            zero_price_is_variant=zero_price_is_variant,
+            default_precision=default_precision,
+            author=author,
+            model_id=model_id,
+            zdr_policy=zdr_policy,
+            endpoint_policy=endpoint_policy,
+            allow_deranked=True,
         )
     except Exception:
         # Display-only block for an already-dropped model: never fail the run.
@@ -984,21 +1659,39 @@ def _stale_filtered_annotations(model_id, catalog_context, args):
     return annotations
 
 
-def _endpoint_stage_drop(extra_dropped, filtered, cand, reason, args):
+def _endpoint_stage_drop(
+    extra_dropped,
+    filtered,
+    cand,
+    reason,
+    args,
+    *,
+    zdr_policy=None,
+    endpoint_policy=None,
+):
     """Count one endpoint-stage drop and append its filtered entry.
 
     Same validated entry shape as build_candidates' drop() plus the optional
-    stale annotations block (absent cache -> reasons only).
+    stale annotations block (absent cache -> reasons only). The annotations
+    are re-derived with the same endpoint policies the live stage used.
     """
     extra_dropped[reason] = extra_dropped.get(reason, 0) + 1
     entry = {"id": cand["id"], "name": cand["name"] or cand["id"], "reasons": [reason]}
-    annotations = _stale_filtered_annotations(cand["id"], cand.get("context"), args)
+    annotations = _stale_filtered_annotations(
+        cand["id"],
+        cand.get("context"),
+        args,
+        zdr_policy=zdr_policy,
+        endpoint_policy=endpoint_policy,
+    )
     if annotations is not None:
         entry["annotations"] = annotations
     filtered.append(entry)
 
 
-def apply_endpoint_pricing(candidates, args, filtered):
+def apply_endpoint_pricing(
+    candidates, args, filtered, *, zdr_policy=None, endpoint_policy=None
+):
     """Reprice every candidate at its baseline endpoint (design section 4.9).
 
     The CLI stage between build_candidates and resolve_quality. Endpoint
@@ -1006,6 +1699,15 @@ def apply_endpoint_pricing(candidates, args, filtered):
     fetch_model_endpoints' per-model cache, but the results are applied PER
     CANDIDATE ID in the original candidates order -- never in completion
     order -- so the stage is deterministic.
+
+    ``zdr_policy`` is the endpoint-level ZDR policy from
+    fetch_openrouter_frontend's FrontendResult (or None when unavailable).
+    When supplied, baseline_eligible rejects an endpoint that is not in the
+    ZDR list for its (model_id, tag) or whose safety_retention is not
+    allowed by the run's --safety-retention mode. This keeps the quoted
+    endpoint as compliant as the model-level gate that admitted the model.
+    ``endpoint_policy`` is the BYOK/moderation/deranked policy from the same
+    result; see endpoint_policy_allowed.
 
     Per candidate: endpoints = fetch. On fetch failure after fetch_json's
     internal retries the model is dropped "endpoint_fetch_failed" and removed
@@ -1054,17 +1756,59 @@ def apply_endpoint_pricing(candidates, args, filtered):
         cand_id = cand["id"]
         if cand_id in failed_ids:
             _endpoint_stage_drop(
-                extra_dropped, filtered, cand, "endpoint_fetch_failed", args
+                extra_dropped,
+                filtered,
+                cand,
+                "endpoint_fetch_failed",
+                args,
+                zdr_policy=zdr_policy,
+                endpoint_policy=endpoint_policy,
             )
             continue
         endpoints = endpoints_by_id[cand_id]
         author = cand_id.partition("/")[0]
-        default_precision = derive_default_precision(endpoints, author)
+        zero_price_is_variant = model_has_paid_endpoint(endpoints)
+        default_precision = derive_default_precision(
+            endpoints, author, zero_price_is_variant, args=args
+        )
+        flags_allow_deranked = False
         eligible_flags = [
-            baseline_eligible(endpoint, default_precision, author, args)
+            baseline_eligible(
+                endpoint,
+                default_precision,
+                author,
+                args,
+                model_id=cand_id,
+                zdr_policy=zdr_policy,
+                endpoint_policy=endpoint_policy,
+                zero_price_is_variant=zero_price_is_variant,
+            )
             for endpoint in endpoints
         ]
         baseline = pick_baseline(endpoints, eligible_flags, args)
+        if baseline is None and endpoint_policy is not None:
+            # Last resort: a deranked endpoint is still callable when no
+            # non-deranked one qualified. Re-run the gate with the deranked
+            # fallback so the model keeps a baseline instead of being dropped.
+            fallback_flags = [
+                baseline_eligible(
+                    endpoint,
+                    default_precision,
+                    author,
+                    args,
+                    model_id=cand_id,
+                    zdr_policy=zdr_policy,
+                    endpoint_policy=endpoint_policy,
+                    zero_price_is_variant=zero_price_is_variant,
+                    allow_deranked=True,
+                )
+                for endpoint in endpoints
+            ]
+            fallback = pick_baseline(endpoints, fallback_flags, args)
+            if fallback is not None:
+                eligible_flags = fallback_flags
+                baseline = fallback
+                flags_allow_deranked = True
         eff = (
             effective_pricing(
                 baseline.get("pricing"), args.min_context, args.input_share
@@ -1073,13 +1817,37 @@ def apply_endpoint_pricing(candidates, args, filtered):
             else None
         )
         if baseline is None or not all(
-            isinstance(eff[key], float) and math.isfinite(eff[key])
+            isinstance(eff[key], float) and math.isfinite(eff[key]) and eff[key] >= 0
             for key in ("price_in", "price_out", "base_price_in", "base_price_out")
         ):
             _endpoint_stage_drop(
-                extra_dropped, filtered, cand, "no_baseline_eligible_endpoint", args
+                extra_dropped,
+                filtered,
+                cand,
+                "no_baseline_eligible_endpoint",
+                args,
+                zdr_policy=zdr_policy,
+                endpoint_policy=endpoint_policy,
             )
             continue
+        cand["zdr_status"] = endpoint_zdr_status(cand_id, baseline, zdr_policy)
+        # DISC is information about the QUOTED endpoint, not whichever
+        # featured endpoint the frontend happened to return. --discount is
+        # therefore applied here, after the baseline exists; no model-level
+        # discount check narrows (or misclassifies) the candidate set.
+        endpoint_discount = (baseline.get("pricing") or {}).get("discount")
+        if args.discount and not has_discount(endpoint_discount):
+            _endpoint_stage_drop(
+                extra_dropped,
+                filtered,
+                cand,
+                "no discount",
+                args,
+                zdr_policy=zdr_policy,
+                endpoint_policy=endpoint_policy,
+            )
+            continue
+        cand["discount"] = endpoint_discount if endpoint_discount is not None else 0.0
         # The advertised models-API scalars, captured before the mutation.
         advertised_pricing = {
             "input_per_1m": cand["price_in"],
@@ -1128,13 +1896,41 @@ def apply_endpoint_pricing(candidates, args, filtered):
         cand["sched_note"] = fmt_sched_note(eff["max_discount"])
         cand["sched_detail"] = fmt_sched_detail(eff["schedule"], eff["peak_blended"])
         cand["endpoints"] = endpoints
+        limits = [
+            value
+            for value in (
+                baseline.get("max_prompt_tokens"),
+                baseline.get("context_length"),
+            )
+            if type(value) is int and value > 0
+        ]
+        baseline_context = min(limits) if limits else None
+        cand["baseline_context"] = (
+            baseline_context if baseline_context is not None else cand["context"]
+        )
         cand["default_precision"] = default_precision
         cand["annotations"] = build_annotations(
-            endpoints, eligible_flags, baseline, cand["context"], args
+            endpoints,
+            eligible_flags,
+            baseline,
+            cand["context"],
+            args,
+            zero_price_is_variant=zero_price_is_variant,
+            default_precision=default_precision,
+            author=author,
+            model_id=cand_id,
+            zdr_policy=zdr_policy,
+            endpoint_policy=endpoint_policy,
+            allow_deranked=flags_allow_deranked,
         )
         cand["advertised_pricing"] = advertised_pricing
         cand["steering"] = build_steering(
-            cand_id, endpoints, eligible_flags, default_precision, args
+            cand_id,
+            endpoints,
+            eligible_flags,
+            default_precision,
+            args,
+            zero_price_is_variant=zero_price_is_variant,
         )
         survivors.append(cand)
     return survivors, extra_dropped
@@ -1333,7 +2129,7 @@ def fetch_session_cost(args, models=None) -> dict | None:
 # `quality` means the best-selectable-depth index.
 CATALOG_QUALITY_SCHEMA_VERSION = CATALOG_SCHEMA_VERSION
 
-# One display-only unlabeled AA reference: the intelligence index and AA's
+# One unlabeled AA measurement record: the intelligence index and AA's
 # benchmark cost, both measured without a reasoning-effort label, plus the
 # source label and its as_of. The record deliberately has no `effort` key.
 CATALOG_UNLABELED_KEYS = ("index", "cost_per_task_usd", "source", "as_of")
@@ -1352,16 +2148,156 @@ def _catalog_index(value) -> float | None:
     return index
 
 
+def _unlabeled_index(value) -> float | None:
+    """A finite in-range unlabeled AA index, or None for poisoned input."""
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return None
+    try:
+        index = float(value)  # huge ints raise OverflowError
+    except OverflowError:
+        return None
+    if not math.isfinite(index) or not 0.0 <= index <= 100.0:
+        return None
+    return index
+
+
+def _parse_catalog_v6_entry(entry: dict, by_id: dict, depths_by_id: dict) -> bool:
+    """Parse one catalog v6 models/filtered entry into by_id and depths_by_id.
+
+    Returns False (after warning) on any malformed field so the caller fails
+    closed for the whole artifact.
+    """
+    model_id = entry["id"]
+    quality = entry.get("quality")
+    match = entry.get("quality_match")
+    if not (match is None and quality is None):
+        if not (isinstance(match, str) and match):
+            warn("published catalog returned an unexpected response shape")
+            return False
+        index = _catalog_index(quality)
+        if index is None:
+            warn("published catalog returned an unexpected response shape")
+            return False
+        effort = entry.get("quality_effort")
+        if effort is not None and not (isinstance(effort, str) and effort):
+            warn("published catalog returned an unexpected response shape")
+            return False
+        recorded = entry.get("quality_as_of")
+        by_id[model_id] = {
+            "index": index,
+            "source": match,
+            "as_of": recorded if isinstance(recorded, str) and recorded else None,
+            "effort": effort,
+        }
+    reasoning = entry.get("reasoning")
+    if reasoning is None:
+        return True
+    if not isinstance(reasoning, dict):
+        warn("published catalog returned an unexpected response shape")
+        return False
+    default_effort = reasoning.get("default_effort")
+    if default_effort is not None and not isinstance(default_effort, str):
+        warn("published catalog returned an unexpected response shape")
+        return False
+    raw_depths = reasoning.get("depths")
+    if raw_depths is None:
+        raw_depths = []
+    if not isinstance(raw_depths, list):
+        warn("published catalog returned an unexpected response shape")
+        return False
+    depths: dict = {}
+    for depth in raw_depths:
+        if not isinstance(depth, dict):
+            warn("published catalog returned an unexpected response shape")
+            return False
+        effort = depth.get("effort")
+        if not (isinstance(effort, str) and effort):
+            warn("published catalog returned an unexpected response shape")
+            return False
+        index = _catalog_index(depth.get("index"))
+        if index is None:
+            warn("published catalog returned an unexpected response shape")
+            return False
+        cost = depth.get("cost_per_task_usd")
+        if cost is not None:
+            cost = _finite_cost(cost)
+            if cost is None:
+                warn("published catalog returned an unexpected response shape")
+                return False
+        source = depth.get("source")
+        if not (isinstance(source, str) and source):
+            warn("published catalog returned an unexpected response shape")
+            return False
+        as_of = depth.get("as_of")
+        if as_of is not None and not isinstance(as_of, str):
+            warn("published catalog returned an unexpected response shape")
+            return False
+        if effort in depths:
+            # Duplicate efforts are ambiguous: fail closed, never guess.
+            warn("published catalog returned an unexpected response shape")
+            return False
+        depths[effort] = {
+            "effort": effort,
+            "index": index,
+            "cost_per_task_usd": cost,
+            "source": source,
+            "as_of": as_of if as_of else None,
+        }
+    unlabeled = reasoning.get("aa_unlabeled")
+    if unlabeled is not None:
+        if not isinstance(unlabeled, dict):
+            warn("published catalog returned an unexpected response shape")
+            return False
+        if any(key not in CATALOG_UNLABELED_KEYS for key in unlabeled):
+            warn("published catalog returned an unexpected response shape")
+            return False
+        if any(key not in unlabeled for key in CATALOG_UNLABELED_KEYS):
+            warn("published catalog returned an unexpected response shape")
+            return False
+        index = _catalog_index(unlabeled.get("index"))
+        if index is None:
+            warn("published catalog returned an unexpected response shape")
+            return False
+        cost = unlabeled.get("cost_per_task_usd")
+        if cost is not None:
+            cost = _finite_cost(cost)
+            if cost is None:
+                warn("published catalog returned an unexpected response shape")
+                return False
+        source = unlabeled.get("source")
+        if not (isinstance(source, str) and source):
+            warn("published catalog returned an unexpected response shape")
+            return False
+        as_of = unlabeled.get("as_of")
+        if as_of is not None and not isinstance(as_of, str):
+            warn("published catalog returned an unexpected response shape")
+            return False
+        unlabeled = {
+            "index": index,
+            "cost_per_task_usd": cost,
+            "source": source,
+            "as_of": as_of if as_of else None,
+        }
+    depths_by_id[model_id] = {
+        "default_effort": default_effort if default_effort else None,
+        "depths": depths,
+        "unlabeled": unlabeled,
+    }
+    return True
+
+
 def _parse_catalog_v6(doc) -> tuple[dict, dict]:
     """Pure parser: a published catalog v6 document -> (by_id, depths_by_id).
 
-    by_id maps id -> {"index", "source", "as_of", "effort"} for the model's
-    main quality (the index at its best selectable depth). The
-    depth map maps id -> {"default_effort", "depths": {effort: record},
-    "unlabeled": record-or-None} for the model's full measured depth list
-    and, when AA measured it without an effort label, the display-only
-    reference; resolve_quality re-selects from it using the
-    best-selectable-depth rules and the unkeyed run's support data.
+    Hydrates both ``models`` and enriched ``filtered`` entries (plain stubs in
+    ``filtered`` are skipped). ``by_id`` maps id -> {"index", "source",
+    "as_of", "effort"} for the model's main quality (the index at its best
+    selectable depth). ``depths_by_id`` maps id -> {"default_effort",
+    "depths": {effort: record}, "unlabeled": record-or-None} for the model's
+    full measured depth list and, when AA measured it without an effort label,
+    the unlabeled measurement record; resolve_quality may promote it in a
+    default run and re-selects depths using the best-selectable-depth rules and
+    the unkeyed run's support data.
 
     Gates (design: failure modes):
     - schema_version must be an int == 6. Earlier catalogs predate the
@@ -1369,11 +2305,12 @@ def _parse_catalog_v6(doc) -> tuple[dict, dict]:
       "published catalog schema vX, expected 6; skipping hydration" and
       yield empty maps. Mixing semantics is never allowed.
     - Any shape surprise -- a non-dict document, a non-int schema_version,
-      a non-list models, a row without a usable id, a main quality that is
-      not finite/in-range, or malformed depth data -- warns and yields
-      empty maps for the WHOLE artifact. Never a partial hydration, never
-      a raise: the catalog is machine-generated, so one malformed row
-      means this is not the artifact we think it is.
+      a non-list models/filtered, a row without a usable id, duplicate ids
+      within or across models/filtered, a main quality that is not
+      finite/in-range, or malformed depth data -- warns and yields empty maps
+      for the WHOLE artifact. Never a partial hydration, never a raise: the
+      catalog is machine-generated, so one malformed row means this is not
+      the artifact we think it is.
     - Rows with quality None and quality_match None are legitimate
       unmatched models; they are skipped in by_id but their depth block is
       still parsed (a model can have measured depths without a main score).
@@ -1399,131 +2336,46 @@ def _parse_catalog_v6(doc) -> tuple[dict, dict]:
     if not isinstance(models, list):
         warn("published catalog returned an unexpected response shape")
         return {}, {}
+    filtered = doc.get("filtered")
+    if filtered is not None and not isinstance(filtered, list):
+        warn("published catalog returned an unexpected response shape")
+        return {}, {}
     by_id: dict = {}
     depths_by_id: dict = {}
+    seen_ids: set[str] = set()
     for entry in models:
         if not isinstance(entry, dict):
             warn("published catalog returned an unexpected response shape")
             return {}, {}
         model_id = entry.get("id")
-        if not (isinstance(model_id, str) and model_id):
+        if not (isinstance(model_id, str) and model_id) or model_id in seen_ids:
             warn("published catalog returned an unexpected response shape")
             return {}, {}
-        quality = entry.get("quality")
-        match = entry.get("quality_match")
-        if not (match is None and quality is None):
-            if not (isinstance(match, str) and match):
-                warn("published catalog returned an unexpected response shape")
-                return {}, {}
-            index = _catalog_index(quality)
-            if index is None:
-                warn("published catalog returned an unexpected response shape")
-                return {}, {}
-            effort = entry.get("quality_effort")
-            if effort is not None and not (isinstance(effort, str) and effort):
-                warn("published catalog returned an unexpected response shape")
-                return {}, {}
-            recorded = entry.get("quality_as_of")
-            by_id[model_id] = {
-                "index": index,
-                "source": match,
-                "as_of": recorded if isinstance(recorded, str) and recorded else None,
-                "effort": effort,
-            }
-        reasoning = entry.get("reasoning")
-        if reasoning is None:
+        seen_ids.add(model_id)
+        if not _parse_catalog_v6_entry(entry, by_id, depths_by_id):
+            return {}, {}
+    for entry in filtered or []:
+        if not isinstance(entry, dict):
+            warn("published catalog returned an unexpected response shape")
+            return {}, {}
+        model_id = entry.get("id")
+        if not (isinstance(model_id, str) and model_id) or model_id in seen_ids:
+            warn("published catalog returned an unexpected response shape")
+            return {}, {}
+        seen_ids.add(model_id)
+        if not any(
+            key in entry
+            for key in (
+                "quality",
+                "quality_match",
+                "quality_effort",
+                "quality_as_of",
+                "reasoning",
+            )
+        ):
             continue
-        if not isinstance(reasoning, dict):
-            warn("published catalog returned an unexpected response shape")
+        if not _parse_catalog_v6_entry(entry, by_id, depths_by_id):
             return {}, {}
-        default_effort = reasoning.get("default_effort")
-        if default_effort is not None and not isinstance(default_effort, str):
-            warn("published catalog returned an unexpected response shape")
-            return {}, {}
-        raw_depths = reasoning.get("depths")
-        if raw_depths is None:
-            raw_depths = []
-        if not isinstance(raw_depths, list):
-            warn("published catalog returned an unexpected response shape")
-            return {}, {}
-        depths: dict = {}
-        for depth in raw_depths:
-            if not isinstance(depth, dict):
-                warn("published catalog returned an unexpected response shape")
-                return {}, {}
-            effort = depth.get("effort")
-            if not (isinstance(effort, str) and effort):
-                warn("published catalog returned an unexpected response shape")
-                return {}, {}
-            index = _catalog_index(depth.get("index"))
-            if index is None:
-                warn("published catalog returned an unexpected response shape")
-                return {}, {}
-            cost = depth.get("cost_per_task_usd")
-            if cost is not None:
-                cost = _finite_cost(cost)
-                if cost is None:
-                    warn("published catalog returned an unexpected response shape")
-                    return {}, {}
-            source = depth.get("source")
-            if not (isinstance(source, str) and source):
-                warn("published catalog returned an unexpected response shape")
-                return {}, {}
-            as_of = depth.get("as_of")
-            if as_of is not None and not isinstance(as_of, str):
-                warn("published catalog returned an unexpected response shape")
-                return {}, {}
-            if effort in depths:
-                # Duplicate efforts are ambiguous: fail closed, never guess.
-                warn("published catalog returned an unexpected response shape")
-                return {}, {}
-            depths[effort] = {
-                "effort": effort,
-                "index": index,
-                "cost_per_task_usd": cost,
-                "source": source,
-                "as_of": as_of if as_of else None,
-            }
-        unlabeled = reasoning.get("aa_unlabeled")
-        if unlabeled is not None:
-            if not isinstance(unlabeled, dict):
-                warn("published catalog returned an unexpected response shape")
-                return {}, {}
-            if any(key not in CATALOG_UNLABELED_KEYS for key in unlabeled):
-                warn("published catalog returned an unexpected response shape")
-                return {}, {}
-            if any(key not in unlabeled for key in CATALOG_UNLABELED_KEYS):
-                warn("published catalog returned an unexpected response shape")
-                return {}, {}
-            index = _catalog_index(unlabeled.get("index"))
-            if index is None:
-                warn("published catalog returned an unexpected response shape")
-                return {}, {}
-            cost = unlabeled.get("cost_per_task_usd")
-            if cost is not None:
-                cost = _finite_cost(cost)
-                if cost is None:
-                    warn("published catalog returned an unexpected response shape")
-                    return {}, {}
-            source = unlabeled.get("source")
-            if not (isinstance(source, str) and source):
-                warn("published catalog returned an unexpected response shape")
-                return {}, {}
-            as_of = unlabeled.get("as_of")
-            if as_of is not None and not isinstance(as_of, str):
-                warn("published catalog returned an unexpected response shape")
-                return {}, {}
-            unlabeled = {
-                "index": index,
-                "cost_per_task_usd": cost,
-                "source": source,
-                "as_of": as_of if as_of else None,
-            }
-        depths_by_id[model_id] = {
-            "default_effort": default_effort if default_effort else None,
-            "depths": depths,
-            "unlabeled": unlabeled,
-        }
     return by_id, depths_by_id
 
 
@@ -1712,6 +2564,281 @@ FRONTEND_AA_CACHE = "openrouter-frontend-aa-v2"
 # supports_reasoning, reasoning_config). Cached separately so a fully cached
 # run keeps the reasoning fallback instead of degrading it to unknown.
 FRONTEND_REASONING_CACHE = "openrouter-frontend-reasoning-v1"
+# The frontend rows' per-endpoint policy flags (is_byok_only,
+# moderation_required, is_deranked, and the provider data policy's
+# training), keyed by (model_id, provider_slug) plus provider-wide rows keyed
+# by the provider slug. Cached separately so a fully cached run keeps the
+# BYOK/moderation/deranked/training gates instead of silently dropping them.
+# v3 keys variant ids (`:free`/`:batch`) and carries provider-wide rows; v2
+# keyed only the base slug and would silently miss variant candidates, so v2
+# rows are ignored.
+FRONTEND_ENDPOINT_POLICY_CACHE = "openrouter-frontend-endpoint-policy-v3"
+
+
+class FrontendResult(tuple):
+    """The 7-tuple fetch_openrouter_frontend returns, plus its policies.
+
+    A tuple subclass so the historical 7-element unpacking keeps working
+    while the endpoint-level policies ride along as attributes:
+
+    * ``zdr_endpoints`` maps ``(model_id, tag)`` to
+      ``{"safety_retention": bool|None}`` for live ZDR-list endpoints; None
+      means "no policy available" (a --no-zdr run or a failed ZDR fetch) and
+      disables the endpoint gate.
+    * ``endpoint_policy`` maps ``(model_id, tag)`` to
+      ``{"byok_only": bool, "moderation_required": bool, "deranked": bool,
+      "training": bool}`` from the frontend ``models/find`` rows, plus
+      provider-wide rows keyed by the provider slug (the tag's first
+      segment) that carry only moderation/training; None means "no policy
+      available" and disables those gates.
+    """
+
+    def __new__(cls, values, zdr_endpoints=None, endpoint_policy=None):
+        result = super().__new__(cls, values)
+        result.zdr_endpoints = zdr_endpoints
+        result.endpoint_policy = endpoint_policy
+        return result
+
+
+def build_zdr_endpoint_policy(entries) -> dict:
+    """Map live ZDR-list entries to ``(model_id, tag)`` -> retention info.
+
+    Only entries whose status is exactly the integer 0 are kept: the ZDR
+    list also carries non-serving endpoints (status -2/-5), and an endpoint
+    that is not serving cannot be a baseline. A missing/empty model_id or
+    tag is skipped: the join needs both. ``safety_retention`` is kept as a
+    bool or None; a non-boolean value is unknown (None), never guessed.
+    """
+    policy = {}
+    for entry in entries if isinstance(entries, list) else []:
+        if not isinstance(entry, dict):
+            continue
+        status = entry.get("status")
+        if type(status) is not int or status != 0:
+            continue
+        model_id = entry.get("model_id")
+        tag = entry.get("tag")
+        if not isinstance(model_id, str) or not model_id:
+            continue
+        if not isinstance(tag, str) or not tag:
+            continue
+        flag = entry.get("safety_retention")
+        if flag is not False and flag is not True:
+            flag = None
+        policy[(model_id, tag)] = {"safety_retention": flag}
+    return policy
+
+
+def _zdr_policy_cache_rows(policy: dict) -> list:
+    """Serialize the policy for the JSON cache (tuples cannot be keys)."""
+    rows = []
+    for (model_id, tag), info in sorted(policy.items()):
+        rows.append([model_id, tag, info.get("safety_retention")])
+    return rows
+
+
+def _zdr_policy_from_cache_rows(rows) -> dict:
+    """Rebuild the policy from the JSON cache's list-of-lists shape."""
+    policy = {}
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, list) or len(row) != 3:
+            continue
+        model_id, tag, flag = row
+        if not isinstance(model_id, str) or not model_id:
+            continue
+        if not isinstance(tag, str) or not tag:
+            continue
+        if flag is not False and flag is not True:
+            flag = None
+        policy[(model_id, tag)] = {"safety_retention": flag}
+    return policy
+
+
+def _merge_policy_flag(current, value):
+    """Fail-closed merge of one policy flag: any True wins, then any False."""
+    if value is True or current is True:
+        return True
+    if value is False or current is False:
+        return False
+    return None
+
+
+def _frontend_model_id(slug: str, endpoint: dict) -> str:
+    """The candidate id a frontend row describes, variant suffix included.
+
+    The frontend payload has one row per model *variant* under the same base
+    slug (`:free`, `:batch`), while candidates and ZDR ids carry the variant
+    suffix. Mirror the discounts keying so a `:free`/`:batch` candidate finds
+    its own row instead of missing the map (or colliding with the standard
+    row and letting API row order decide eligibility).
+    """
+    variant = endpoint.get("variant") or ""
+    if variant in ("", "standard"):
+        return slug
+    return f"{slug}:{variant}"
+
+
+def build_endpoint_policy(entries) -> dict:
+    """Map frontend ``models/find`` rows to ``(model_id, tag)`` policy info.
+
+    Each row is a model+endpoint pair: ``slug`` names the model,
+    ``endpoint.variant`` names the variant (a `:free`/`:batch` candidate id
+    keeps that suffix), and ``endpoint.provider_slug`` names the endpoint's
+    provider/region (the same value as the public endpoint ``tag``).
+
+    Two kinds of entry are produced:
+
+    * the exact endpoint entry, keyed by ``(model_id, provider_slug)``,
+      carrying ``is_byok_only``, ``moderation_required``, ``is_deranked``
+      and ``training``;
+    * a provider-level entry, keyed by the base model id and the provider
+      slug (the tag's first segment, e.g. ``amazon-bedrock`` for
+      ``amazon-bedrock/eu-west-1`` and ``google-vertex`` for
+      ``google-vertex/global``), carrying only ``moderation_required`` and
+      ``training``. The live payload reports both provider-wide, so a
+      baseline on an unlisted regional sibling of the same provider must
+      inherit them, and the entry is variant-agnostic so a batch/free-only
+      frontend row still informs the base candidate. ``is_byok_only`` and
+      ``is_deranked`` stay endpoint-level because they really do differ per
+      endpoint/variant.
+
+    ``training`` on the exact entry is True when either the endpoint's
+    ``data_policy`` or the provider's ``provider_info.dataPolicy`` says so
+    (the stricter value wins), and False only when both known values are
+    False. The provider-wide entry takes only
+    ``provider_info.dataPolicy.training``: an endpoint-level value is
+    variant-specific (a `:free` row can train while its paid sibling does
+    not) and must not reject the sibling. A non-boolean value is unknown
+    (None), never guessed. A row without a slug or
+    provider_slug is skipped: the join needs both. The map is only as
+    complete as the frontend payload (it lists the endpoints the site
+    shows), so an absent key means "no policy known" and the endpoint is
+    allowed (fail-open; see endpoint_policy_allowed).
+    """
+    policy = {}
+    for entry in entries if isinstance(entries, list) else []:
+        if not isinstance(entry, dict):
+            continue
+        slug = entry.get("slug")
+        endpoint = entry.get("endpoint")
+        if not isinstance(endpoint, dict):
+            continue
+        tag = endpoint.get("provider_slug")
+        if not isinstance(slug, str) or not slug:
+            continue
+        if not isinstance(tag, str) or not tag:
+            continue
+        model_id = _frontend_model_id(slug, endpoint)
+        byok = endpoint.get("is_byok_only")
+        moderation = endpoint.get("moderation_required")
+        deranked = endpoint.get("is_deranked")
+
+        endpoint_training = None
+        endpoint_policy_row = endpoint.get("data_policy")
+        if isinstance(endpoint_policy_row, dict) and isinstance(
+            endpoint_policy_row.get("training"), bool
+        ):
+            endpoint_training = endpoint_policy_row["training"]
+        provider_info = endpoint.get("provider_info")
+        provider_data_policy = (
+            provider_info.get("dataPolicy") if isinstance(provider_info, dict) else None
+        )
+        provider_training = None
+        if isinstance(provider_data_policy, dict) and isinstance(
+            provider_data_policy.get("training"), bool
+        ):
+            provider_training = provider_data_policy["training"]
+        # For this endpoint, the stricter of the two levels wins. The
+        # endpoint-level value is variant-specific (a `:free` row may train
+        # while its paid sibling does not), so it never propagates to the
+        # provider-wide entry below.
+        training = _merge_policy_flag(endpoint_training, provider_training)
+
+        exact_key = (model_id, tag)
+        exact = policy.setdefault(
+            exact_key,
+            {
+                "byok_only": None,
+                "moderation_required": None,
+                "deranked": None,
+                "training": None,
+            },
+        )
+        exact["byok_only"] = _merge_policy_flag(
+            exact["byok_only"], byok if isinstance(byok, bool) else None
+        )
+        exact["moderation_required"] = _merge_policy_flag(
+            exact["moderation_required"],
+            moderation if isinstance(moderation, bool) else None,
+        )
+        exact["deranked"] = _merge_policy_flag(
+            exact["deranked"], deranked if isinstance(deranked, bool) else None
+        )
+        exact["training"] = _merge_policy_flag(exact["training"], training)
+
+        provider_tag = provider_slug_from_tag(tag)
+        if provider_tag:
+            # Provider-wide flags are a property of the provider, not of one
+            # variant: key them by the BASE model id so a batch-only frontend
+            # row still tells the base candidate that its provider moderates
+            # or trains. byok/deranked stay on the exact entry above.
+            provider_key = (slug, provider_tag)
+            provider = policy.setdefault(
+                provider_key,
+                {
+                    "byok_only": None,
+                    "moderation_required": None,
+                    "deranked": None,
+                    "training": None,
+                },
+            )
+            provider["moderation_required"] = _merge_policy_flag(
+                provider["moderation_required"],
+                moderation if isinstance(moderation, bool) else None,
+            )
+            provider["training"] = _merge_policy_flag(
+                provider["training"], provider_training
+            )
+    return policy
+
+
+def _endpoint_policy_cache_rows(policy: dict) -> list:
+    """Serialize the endpoint policy for the JSON cache."""
+    rows = []
+    for (model_id, tag), info in sorted(policy.items()):
+        rows.append(
+            [
+                model_id,
+                tag,
+                info.get("byok_only"),
+                info.get("moderation_required"),
+                info.get("deranked"),
+                info.get("training"),
+            ]
+        )
+    return rows
+
+
+def _endpoint_policy_from_cache_rows(rows) -> dict:
+    """Rebuild the endpoint policy from the JSON cache's list-of-lists shape."""
+    policy = {}
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, list) or len(row) != 6:
+            continue
+        model_id, tag, byok, moderation, deranked, training = row
+        if not isinstance(model_id, str) or not model_id:
+            continue
+        if not isinstance(tag, str) or not tag:
+            continue
+        policy[(model_id, tag)] = {
+            "byok_only": byok if isinstance(byok, bool) else None,
+            "moderation_required": (
+                moderation if isinstance(moderation, bool) else None
+            ),
+            "deranked": deranked if isinstance(deranked, bool) else None,
+            "training": training if isinstance(training, bool) else None,
+        }
+    return policy
 
 
 def fetch_openrouter_frontend(args):
@@ -1722,17 +2849,35 @@ def fetch_openrouter_frontend(args):
     serves ZDR and is skipped entirely under --no-zdr. Each payload caches
     independently under its own key and is cached only when non-empty, so a
     degraded payload self-heals on the next run. A base-URL outage never
-    blocks the ZDR fetch, and vice versa. Returns
-    (discounts, zdr_ids, aa_by_id, cache_hits, frontend_models) where
-    cache_hits names the payloads served from cache ("discounts", "zdr",
-    "aa"), and frontend_models is the frontend listing projected to the
-    fields build_reasoning_metadata needs (slug, permaslug,
-    supports_reasoning, reasoning_config).
+    blocks the ZDR fetch, and vice versa. Returns a FrontendResult: the
+    7-tuple (discounts, zdr_ids, zdr_strict_ids, zdr_sr_ids, aa_by_id,
+    cache_hits, frontend_models) plus a ``zdr_endpoints`` attribute. zdr_ids
+    is every model with a ZDR-list endpoint, zdr_strict_ids the subset with
+    at least one endpoint whose safety_retention is exactly False,
+    zdr_sr_ids the subset with at least one endpoint whose safety_retention
+    is exactly True, cache_hits names the payloads served from cache
+    ("discounts", "zdr", "aa"), and frontend_models is the frontend listing
+    projected to the fields build_reasoning_metadata needs (slug, permaslug,
+    supports_reasoning, reasoning_config). ``zdr_endpoints`` maps each live
+    (model_id, tag) to {"safety_retention": bool|None}; it is None when no
+    policy is available (--no-zdr or a failed ZDR fetch) so the endpoint
+    gate stays off. ``endpoint_policy`` maps each frontend
+    (model_id, provider_slug) to {"byok_only", "moderation_required",
+    "deranked", "training"} bools, plus provider-wide rows keyed by the
+    provider slug; it is None when the base payload is unavailable so those
+    gates stay off. The v6 ZDR cache payload is
+    {"zdr": [...], "strict": [...], "sr": [...], "endpoints": [[...], ...]};
+    older keys and shapes are ignored. The endpoint policy caches under its
+    own v3 key as a list of [model_id, provider_slug, byok, moderation,
+    deranked, training] rows.
     """
     discounts = {}
     aa_by_id = {}
     zdr_ids = set()
+    zdr_strict_ids = set()
+    zdr_sr_ids = set()
     frontend_models = []
+    endpoint_policy = None
     cache_hits = set()
 
     aa_from_cache = False
@@ -1749,8 +2894,17 @@ def fetch_openrouter_frontend(args):
         cached = load_cache(FRONTEND_REASONING_CACHE, args.cache_ttl)
         if cached:
             frontend_models = cached
+        cached = load_cache(FRONTEND_ENDPOINT_POLICY_CACHE, args.cache_ttl)
+        if cached:
+            endpoint_policy = _endpoint_policy_from_cache_rows(cached)
+            cache_hits.add("endpoint_policy")
 
-    if not discounts or not aa_from_cache:
+    if (
+        not discounts
+        or not aa_from_cache
+        or not frontend_models
+        or endpoint_policy is None
+    ):
         try:
             payload = fetch_json(OPENROUTER_DISCOUNTS_URL, timeout=30)
         except Exception as exc:
@@ -1758,6 +2912,14 @@ def fetch_openrouter_frontend(args):
                 warn(f"could not fetch discount data: {exc}")
             if not aa_from_cache:
                 warn(f"could not fetch AA benchmark data: {exc}")
+            if endpoint_policy is None:
+                # The policy gates would silently disappear: the catalog still
+                # records the flags and a ranked price would be presented as
+                # BYOK/moderation/training-checked when it is not.
+                warn(
+                    f"could not fetch endpoint policy data: {exc} "
+                    "(BYOK, moderation, deranked and training gates are off)"
+                )
         else:
             data = payload.get("data") if isinstance(payload, dict) else None
             entries = data.get("models") if isinstance(data, dict) else None
@@ -1802,27 +2964,92 @@ def fetch_openrouter_frontend(args):
             if fresh_reasoning:
                 frontend_models = fresh_reasoning
                 save_cache(FRONTEND_REASONING_CACHE, frontend_models)
+            fresh_policy = build_endpoint_policy(entries)
+            if fresh_policy:
+                endpoint_policy = fresh_policy
+                save_cache(
+                    FRONTEND_ENDPOINT_POLICY_CACHE,
+                    _endpoint_policy_cache_rows(endpoint_policy),
+                )
+                cache_hits.discard("endpoint_policy")
+            elif endpoint_policy is None:
+                # Same silent-drop risk as a transport failure: an empty map
+                # means the response shape changed, so name it instead of
+                # running with every policy gate disabled.
+                warn(
+                    "no endpoint policy entries found; treating the "
+                    "BYOK/moderation/deranked/training gates as unavailable"
+                )
 
-    if args.no_zdr:
-        return discounts, zdr_ids, aa_by_id, cache_hits, frontend_models
-    if not args.no_cache:
-        # v3: the id set now comes from the per-endpoint ZDR list; v1/v2
-        # sets were derived from the models/find response and must never
-        # be read.
-        cached = load_cache("openrouter-zdr-v3", args.cache_ttl)
-        if cached:
-            return (
+    if args.no_zdr and not getattr(args, "zdr_facts", False):
+        return FrontendResult(
+            (
                 discounts,
-                set(cached),
+                zdr_ids,
+                zdr_strict_ids,
+                zdr_sr_ids,
                 aa_by_id,
-                cache_hits | {"zdr"},
+                cache_hits,
                 frontend_models,
+            ),
+            None,
+            endpoint_policy,
+        )
+    if not args.no_cache:
+        # v6: the split and the endpoint policy come from the per-endpoint
+        # ZDR list; v1/v2 sets were derived from the models/find response,
+        # v3 was a bare id list and v4/v5 had only the id lists (no endpoint
+        # policy), so none of them may be read. Every element is type-checked
+        # before the sets are built: a malformed cache must fall through to
+        # the fetch, never crash the run or admit a policy-less pool.
+        cached = load_cache(ZDR_CACHE, args.cache_ttl)
+
+        def _str_list(value):
+            return isinstance(value, list) and all(
+                isinstance(item, str) and item for item in value
             )
+
+        if (
+            isinstance(cached, dict)
+            and _str_list(cached.get("zdr"))
+            and _str_list(cached.get("strict"))
+            and _str_list(cached.get("sr"))
+            and isinstance(cached.get("endpoints"), list)
+            and cached["zdr"]
+            and cached["endpoints"]
+        ):
+            cached_policy = _zdr_policy_from_cache_rows(cached["endpoints"])
+            if cached_policy:
+                return FrontendResult(
+                    (
+                        discounts,
+                        set(cached["zdr"]),
+                        set(cached["strict"]),
+                        set(cached["sr"]),
+                        aa_by_id,
+                        cache_hits | {"zdr"},
+                        frontend_models,
+                    ),
+                    cached_policy,
+                    endpoint_policy,
+                )
     try:
         payload = fetch_json(OPENROUTER_ZDR_URL, timeout=30)
     except Exception as exc:
         warn(f"could not fetch ZDR data: {exc}")
-        return discounts, zdr_ids, aa_by_id, cache_hits, frontend_models
+        return FrontendResult(
+            (
+                discounts,
+                zdr_ids,
+                zdr_strict_ids,
+                zdr_sr_ids,
+                aa_by_id,
+                cache_hits,
+                frontend_models,
+            ),
+            None,
+            endpoint_policy,
+        )
     # One entry per ZDR endpoint, keyed by the exact model id (variants
     # such as :free are listed individually). An id is ZDR iff it has at
     # least one ZDR endpoint. The models/find ?zdr=true filter cannot be
@@ -1835,8 +3062,20 @@ def fetch_openrouter_frontend(args):
     # and -10 without describing them, so the meaning of the non-zero values
     # is unverified; treat anything other than 0, including a missing
     # status, as not serving (fail closed).
+    #
+    # The list is wider than zero data retention: an endpoint flagged
+    # safety_retention=True may retain prompts for abuse investigation, so it
+    # is not ZDR. Three sets come out of it: every listed id; the "strict" ids,
+    # which have at least one endpoint saying safety_retention is exactly
+    # False; and the "sr" ids, which have at least one endpoint saying it is
+    # exactly True. A missing, null or non-boolean value lands in neither of
+    # the latter two, so an unknown retention status is never strict and never
+    # counts as the explicit Safety Retention a Google model may use -- fail
+    # closed, which is what --safety-retention none and google refuse.
     entries = payload.get("data") if isinstance(payload, dict) else None
     ids = set()
+    strict_ids = set()
+    sr_ids = set()
     for entry in entries if isinstance(entries, list) else []:
         if not isinstance(entry, dict):
             continue
@@ -1846,11 +3085,71 @@ def fetch_openrouter_frontend(args):
         model_id = entry.get("model_id")
         if isinstance(model_id, str) and model_id:
             ids.add(model_id)
+            flag = entry.get("safety_retention")
+            if flag is False:
+                strict_ids.add(model_id)
+            elif flag is True:
+                sr_ids.add(model_id)
     if not ids:
         warn("no ZDR entries found; treating ZDR data as unavailable")
-        return discounts, zdr_ids, aa_by_id, cache_hits, frontend_models
-    save_cache("openrouter-zdr-v3", sorted(ids))
-    return discounts, ids, aa_by_id, cache_hits, frontend_models
+        return FrontendResult(
+            (
+                discounts,
+                zdr_ids,
+                zdr_strict_ids,
+                zdr_sr_ids,
+                aa_by_id,
+                cache_hits,
+                frontend_models,
+            ),
+            None,
+            endpoint_policy,
+        )
+    zdr_policy = build_zdr_endpoint_policy(entries)
+    if not zdr_policy:
+        # A payload with ids but no usable (model_id, tag) pairs would leave
+        # every endpoint non-compliant and silently wipe the pool. Refuse the
+        # data the way an empty list is refused, so the run fails closed with
+        # a clear message instead.
+        warn(
+            "no usable ZDR endpoint policy entries; treating ZDR data as "
+            "unavailable (--no-zdr to override)"
+        )
+        return FrontendResult(
+            (
+                discounts,
+                zdr_ids,
+                zdr_strict_ids,
+                zdr_sr_ids,
+                aa_by_id,
+                cache_hits,
+                frontend_models,
+            ),
+            None,
+            endpoint_policy,
+        )
+    save_cache(
+        ZDR_CACHE,
+        {
+            "zdr": sorted(ids),
+            "strict": sorted(strict_ids),
+            "sr": sorted(sr_ids),
+            "endpoints": _zdr_policy_cache_rows(zdr_policy),
+        },
+    )
+    return FrontendResult(
+        (
+            discounts,
+            ids,
+            strict_ids,
+            sr_ids,
+            aa_by_id,
+            cache_hits,
+            frontend_models,
+        ),
+        zdr_policy,
+        endpoint_policy,
+    )
 
 
 def parse_price(value) -> float | None:
@@ -1874,6 +3173,19 @@ def parse_non_negative_price(value) -> float | None:
     if price is None or not math.isfinite(price) or price < 0:
         return None
     return price
+
+
+def _parse_discount(value) -> float | None:
+    """A finite discount fraction in [0, 1]; malformed/out-of-range -> None.
+
+    OpenRouter reports discounts as fractions (0.25 == 25%). A bool, NaN,
+    infinity, negative value or a value above 1 is malformed; the caller
+    treats it as no discount rather than publishing a nonsensical percentage.
+    """
+    discount = parse_non_negative_price(value)
+    if discount is None or discount > 1.0:
+        return None
+    return discount
 
 
 # ---------------------------------------------------------------------------
@@ -2396,13 +3708,16 @@ def _classify_aa_effort_tokens(raw: str) -> tuple[str | None, bool]:
 
 
 def _warn_unknown_aa_shape(parenthetical: str | None) -> None:
-    """Warn once per distinct unrecognized effort shape (spec §6.1)."""
-    if parenthetical is not None:
-        detail = f"parenthetical {parenthetical!r}"
-        shape = "parenthetical:" + norm_key(parenthetical)
-    else:
-        detail = "no effort label"
-        shape = "no-effort-label"
+    """Warn once per distinct unrecognized effort shape (spec §6.1).
+
+    A row with no trailing parenthetical at all is the ordinary unlabeled
+    shape, not a surprise: it is the row the promotion accepts in a default
+    run. Only an unrecognized parenthetical is worth a warning.
+    """
+    if parenthetical is None:
+        return
+    detail = f"parenthetical {parenthetical!r}"
+    shape = "parenthetical:" + norm_key(parenthetical)
     if shape in _AA_WARNED_UNKNOWN_SHAPES:
         return
     _AA_WARNED_UNKNOWN_SHAPES.add(shape)
@@ -2441,14 +3756,19 @@ def parse_aa_effort(name: str, slug: str) -> dict:
     if effort is None and not ambiguous:
         effort = slug_effort
 
-    if effort is None and not ambiguous:
-        _warn_unknown_aa_shape(name_match.group(1) if name_match is not None else None)
+    # A trailing parenthetical that names no effort is not the same as a
+    # bare unlabeled row: the model carries a qualifier this parser does
+    # not understand, so the promotion must not treat it as unlabeled.
+    unrecognized = bool(name_match) and effort is None and not ambiguous
+    if unrecognized:
+        _warn_unknown_aa_shape(name_match.group(1))
 
     return {
         "base_name": base_name,
         "base_slug": base_slug,
         "effort": effort,
         "ambiguous": ambiguous,
+        "unrecognized": unrecognized,
     }
 
 
@@ -2547,7 +3867,9 @@ def aa_api_entries(api_key: str) -> tuple[list, float | int | None]:
                 index = float(raw)  # huge ints raise OverflowError
             except OverflowError:
                 continue
-            if not math.isfinite(index):
+            if not math.isfinite(index) or not 0.0 <= index <= 100.0:
+                # The published contract bounds every AA index to 0-100;
+                # reject drift here instead of failing the site build later.
                 continue
             entry_id = item.get("id")
             entry_id = entry_id if isinstance(entry_id, str) and entry_id else None
@@ -2779,14 +4101,16 @@ def build_aa_depth_lookup(entries):
 
 
 def build_aa_unlabeled_lookup(entries):
-    """Index display-only AA rows that carry no reasoning-effort label.
+    """Index AA rows that carry no reasoning-effort label.
 
     AA sometimes ranks a model once, with no effort parenthetical and no
-    effort-suffixed slug ("GLM-5.3-Flash"). Such a row cannot fill QUAL:
-    the index is not tied to a selectable effort, so it may not be the
-    quality the user gets. It is still useful as a reference, so it is
-    indexed here, separately from build_aa_depth_lookup's effort-keyed
-    groups (which skip these rows entirely).
+    effort-suffixed slug ("GLM-5.3-Flash"). The index is not tied to a
+    selectable effort, so it is indexed separately from
+    build_aa_depth_lookup's effort-keyed groups (which skip these rows
+    entirely). A default run may promote it as the last tier, with
+    ``quality_effort: null``; an explicit ``--reasoning-effort`` run keeps it
+    as a display-only reference. A trailing parenthetical that is not a
+    recognized effort is excluded: it is display-only, never unlabeled.
 
     Each record is {"index", "cost_per_task_usd", "source": "aa", "as_of"}.
     Rows with an effort label, an ambiguous label, a non-finite index or no
@@ -2809,7 +4133,7 @@ def build_aa_unlabeled_lookup(entries):
         if dedupe_key in seen:
             continue
         parsed = parse_aa_effort(entry.get("name") or "", entry.get("slug") or "")
-        if parsed["effort"] or parsed["ambiguous"]:
+        if parsed["effort"] or parsed["ambiguous"] or parsed["unrecognized"]:
             continue
         raw_index = entry.get("index")
         if not isinstance(raw_index, (int, float)) or isinstance(raw_index, bool):
@@ -2818,7 +4142,7 @@ def build_aa_unlabeled_lookup(entries):
             index = float(raw_index)  # huge ints raise OverflowError
         except OverflowError:
             continue
-        if not math.isfinite(index):
+        if not math.isfinite(index) or not 0.0 <= index <= 100.0:
             continue
         seen.add(dedupe_key)
         record = {
@@ -2853,6 +4177,35 @@ def build_aa_unlabeled_lookup(entries):
     return lookup
 
 
+def _lookup_group(model, lookup):
+    """Return (found, value) for the first present key in the tier walk.
+
+    The key order is the legacy one: full id, base id, display name, display
+    name sans parentheticals; at each tier the creator-qualified key is tried
+    before the unqualified key. A present key whose value is None is reported
+    as found, so an ambiguous AA unlabeled key can block a catalog fallback.
+    """
+    if not isinstance(lookup, dict):
+        return False, None
+    model_id = model.get("id") or ""
+    name = model.get("name") or ""
+    display = PROVIDER_PREFIX_RE.sub("", name).strip()
+    without_variant = model_id.split(":", 1)[0]
+    _, _, base = without_variant.partition("/")
+    creator = normalize_provider(without_variant.partition("/")[0])
+    for raw in (model_id, base, display, PAREN_RE.sub(" ", display)):
+        normalized = norm_key(raw)
+        if not normalized:
+            continue
+        if creator:
+            qualified_key = f"{creator}:{normalized}"
+            if qualified_key in lookup:
+                return True, lookup[qualified_key]
+        if normalized in lookup:
+            return True, lookup[normalized]
+    return False, None
+
+
 def _depth_group(model, lookup):
     """The candidate's matching lookup value, or None.
 
@@ -2872,25 +4225,7 @@ def _depth_group(model, lookup):
     means one tier cannot otherwise resolve to multiple base groups. The
     fuzzy pass is never used here -- it is the #17 conflation bug.
     """
-    if not isinstance(lookup, dict):
-        return None
-    model_id = model.get("id") or ""
-    name = model.get("name") or ""
-    display = PROVIDER_PREFIX_RE.sub("", name).strip()
-    without_variant = model_id.split(":", 1)[0]
-    _, _, base = without_variant.partition("/")
-    creator = normalize_provider(without_variant.partition("/")[0])
-    for raw in (model_id, base, display, PAREN_RE.sub(" ", display)):
-        normalized = norm_key(raw)
-        if not normalized:
-            continue
-        if creator:
-            qualified_key = f"{creator}:{normalized}"
-            if qualified_key in lookup:
-                return lookup[qualified_key]
-        if normalized in lookup:
-            return lookup[normalized]
-    return None
+    return _lookup_group(model, lookup)[1]
 
 
 def match_depth_quality(model, lookup, effort):
@@ -3150,6 +4485,7 @@ def build_aa_benchmarks(benchmarks, models=None) -> dict:
                 isinstance(value, (int, float))
                 and not isinstance(value, bool)
                 and math.isfinite(value)
+                and 0.0 <= value <= 100.0
             ):
                 trio[field] = float(value)
         if not trio:
@@ -3320,6 +4656,111 @@ def supports_effort(reasoning: dict | None, effort: str) -> bool:
     return False
 
 
+_REASONING_GATEWAY_SET = frozenset(REASONING_GATEWAY_EFFORTS)
+
+
+def _has_usable_reasoning_meta(reasoning: dict) -> bool:
+    raw_supported = reasoning.get("supported_efforts")
+    has_supported = isinstance(raw_supported, (list, tuple)) and any(
+        isinstance(e, str) and e for e in raw_supported
+    )
+    default_effort = reasoning.get("default_effort")
+    return bool(
+        reasoning.get("is_reasoning") is not None
+        or has_supported
+        or reasoning.get("mandatory") is True
+        or reasoning.get("supports_max_tokens") is True
+        or reasoning.get("default_enabled") is not None
+        or (
+            isinstance(default_effort, str)
+            and default_effort
+            and default_effort != "none"
+        )
+    )
+
+
+def compute_preferred_effort(
+    reasoning: dict | None, quality, quality_effort: str | None
+) -> dict:
+    """Canonical (preferred_effort, effort_basis, highest_supported) for a model.
+
+    Computed once in the producer so catalog.json, data.json, CLI, web,
+    litellm_steering.json and the OpenCode plugin expose identical values:
+      - Non-reasoning (is_reasoning is False) or unknown (is_reasoning is None
+        with no usable reasoning metadata): all three fields are None.
+      - selectable_gateway: supported_efforts entries in REASONING_GATEWAY_EFFORTS,
+        excluding "none" when mandatory is True, ordered deepest-first.
+      - highest_supported: first entry of selectable_gateway, or None.
+      - quality is None (no quality / explicit run miss): preferred is None,
+        basis is None (default_effort stays separate, never a preferred fallback).
+      - quality is non-null with a measured gateway quality_effort: that effort
+        with basis "measured", unless mandatory forbids "none" or a non-empty
+        supported_efforts excludes it; single-state toggles measured at "none"
+        keep "none" / "measured". Non-gateway sentinels ("reasoning") yield None.
+      - quality is non-null with quality_effort None/empty (promoted unlabeled):
+        highest non-"none" entry of selectable_gateway with basis "unlabeled",
+        or (None, None) when only "none" / empty.
+    """
+    none_result = {
+        "preferred_effort": None,
+        "effort_basis": None,
+        "highest_supported": None,
+    }
+    if not isinstance(reasoning, dict):
+        return dict(none_result)
+    is_reasoning = reasoning.get("is_reasoning")
+    if is_reasoning is False:
+        return dict(none_result)
+
+    raw_supported = reasoning.get("supported_efforts")
+    supported = (
+        [e for e in raw_supported if isinstance(e, str) and e]
+        if isinstance(raw_supported, (list, tuple))
+        else []
+    )
+    mandatory = reasoning.get("mandatory") is True
+    default_effort = reasoning.get("default_effort")
+    default_enabled = reasoning.get("default_enabled")
+    supports_max_tokens = reasoning.get("supports_max_tokens") is True
+
+    if is_reasoning is None and not _has_usable_reasoning_meta(reasoning):
+        return dict(none_result)
+
+    supported_set = {e for e in supported if e in _REASONING_GATEWAY_SET}
+    selectable_gateway = [
+        e
+        for e in REASONING_GATEWAY_EFFORTS
+        if e in supported_set and not (mandatory and e == "none")
+    ]
+    highest_supported = selectable_gateway[0] if selectable_gateway else None
+
+    preferred_effort = None
+    effort_basis = None
+    if quality is not None:
+        if isinstance(quality_effort, str) and quality_effort:
+            if quality_effort in _REASONING_GATEWAY_SET:
+                if mandatory and quality_effort == "none":
+                    pass
+                elif supported:
+                    if quality_effort in selectable_gateway:
+                        preferred_effort = quality_effort
+                        effort_basis = "measured"
+                elif quality_effort == "none":
+                    preferred_effort = "none"
+                    effort_basis = "measured"
+        else:
+            non_none = [e for e in selectable_gateway if e != "none"]
+            if non_none:
+                preferred_effort = non_none[0]
+                effort_basis = "unlabeled"
+
+    return {
+        "preferred_effort": preferred_effort,
+        "effort_basis": effort_basis,
+        "highest_supported": highest_supported,
+    }
+
+
 def build_reasoning_metadata(
     models: list[dict], frontend_models: list[dict] | None = None
 ) -> dict[str, dict]:
@@ -3425,17 +4866,27 @@ def select_default_depth(cand: dict, depths: dict[str, dict]) -> str | None:
     """Select the highest finite measured effort the candidate can run.
 
     A non-empty supported-effort list limits measured records to selectable
-    efforts. Missing or empty metadata leaves all measured records eligible,
-    including the single-state ``reasoning`` pseudo-effort used by older
-    candidate mappings. Equal scores prefer the deeper effort.
+    efforts. Missing metadata leaves all measured records eligible. An empty
+    list is a single-state model: only the internal ``reasoning`` row is
+    selectable, plus ``none`` when reasoning is not mandatory (the same rule
+    as supports_effort). Equal scores prefer the deeper effort.
     """
     supported = cand.get("supported_efforts")
+    reasoning = cand.get("reasoning")
+    if supported is None and isinstance(reasoning, dict):
+        supported = reasoning.get("supported_efforts")
     if supported is None:
-        reasoning = cand.get("reasoning")
-        supported = (
-            reasoning.get("supported_efforts") if isinstance(reasoning, dict) else None
-        )
-    selectable = set(supported) if supported else None
+        selectable = None
+    elif supported:
+        selectable = set(supported)
+    else:
+        # Empty list is a single-state/token-budget model, not "all efforts
+        # allowed": only the internal reasoning state (and the off switch
+        # for a non-mandatory model) can be selected -- the same rule
+        # supports_effort applies.
+        selectable = {"reasoning"}
+        if not isinstance(reasoning, dict) or reasoning.get("mandatory") is not True:
+            selectable.add("none")
 
     best_effort = None
     best_index = None
@@ -3482,10 +4933,11 @@ def resolve_quality(
     unlabeled_lookup=None,
     catalog_depths=None,
     requested_effort="default",
+    enforce_effort_support=False,
 ):
     """Per-candidate quality records: AA API primary, catalog next, OR last.
 
-    Depth-aware mode (either new input is not None; run() always passes the
+    Depth-aware mode (any lookup input is not None; run() always passes the
     AA depth lookup) selects the highest-scoring selectable record when
     requested_effort is "default". An explicit --reasoning-effort selects
     exactly that effort. Resolution order per candidate:
@@ -3499,26 +4951,32 @@ def resolve_quality(
          non-reasoning (is_reasoning False) at effort "none". The trio has
          no effort label, so a reasoning model never uses it as its main
          score; unknown reasoning is not non-reasoning.
-      4. No record -- the candidate stays quality-blind.
+      4. The unlabeled AA row -- a finite reference from
+         ``unlabeled_lookup`` (keyed runs) or the catalog depth map's
+         ``unlabeled`` record (unkeyed runs). A default run fills the main
+         record with ``effort: None``; an explicit effort keeps it
+         display-only. A present-but-None lookup key is an ambiguity and
+         blocks the catalog fallback.
+      5. No record -- the candidate stays quality-blind.
 
-    A quality-blind candidate may still carry a display-only AA reference:
-    rows AA measures without an effort label cannot fill QUAL, so
-    ``unlabeled_lookup`` (keyed runs) or the catalog depth map's
-    ``unlabeled`` record (unkeyed runs) is attached as
-    ``cand["quality_unlabeled"]`` when no main record resolved. It never
-    enters quality_by_id and never changes the score.
+    The unlabeled reference is also attached as
+    ``cand["quality_unlabeled"]`` whenever no known-effort record resolved
+    (it carries AA's $/task); it is the same measurement, not a second one.
+    A promoted record's source is "aa" for the keyed lookup and "catalog"
+    for the hydrated depth map.
 
     Default selection considers only finite records whose efforts are
     selectable when support metadata is non-empty; ties prefer the deeper
     effort. Explicit selection remains strict: another effort is never
     substituted. A reasoning model never falls through to the OR trio.
 
-    The legacy path (both new inputs None) keeps the pre-depth behavior:
+    The legacy path (all lookup inputs None) keeps the pre-depth behavior:
     match_quality's exact tiers, then the hydrated catalog_quality by id,
     then the OR trio for any model.
 
     Every depth-mode record is {"index", "source", "as_of", "effort",
-    "drift", "or_index", "or_as_of"}; legacy records omit "effort".
+    "drift", "or_index", "or_as_of"}; legacy AA/catalog records may omit
+    "effort", and the legacy OR trio carries "none".
     Drift is computed only when the winner is not OpenRouter and only
     like-for-like: the old |index - or_index| >= 3.0 rule applies at effort
     "none"; any other effort keeps the OR reference but sets drift None.
@@ -3529,13 +4987,28 @@ def resolve_quality(
     """
     quality_by_id = {}
     source_by_id = {}
-    depth_mode = depth_lookup is not None or catalog_depths is not None
+    depth_mode = (
+        depth_lookup is not None
+        or catalog_depths is not None
+        or unlabeled_lookup is not None
+    )
     for cand in candidates:
         # A previous pass may have attached a display-only reference; a
         # resolved record makes it stale, so never let it survive.
         cand.pop("quality_unlabeled", None)
         record = None
         if depth_mode:
+            reasoning_meta = (
+                cand.get("reasoning")
+                if isinstance(cand.get("reasoning"), dict)
+                else None
+            )
+            effort_allowed = (
+                not enforce_effort_support
+                or requested_effort == "default"
+                or supports_effort(reasoning_meta, requested_effort)
+                or requested_effort == (reasoning_meta or {}).get("default_effort")
+            )
             default_effort = cand.get("default_effort")
             effort = (
                 requested_effort if requested_effort != "default" else default_effort
@@ -3544,42 +5017,47 @@ def resolve_quality(
             group = _depth_group(cand, depth_lookup) if depth_lookup else None
             if group is not None:
                 measured = _ordered_depth_records(group)
-                selected_effort = (
-                    effort
-                    if requested_effort != "default"
-                    else select_default_depth(cand, group)
-                )
-                depth_record = group.get(selected_effort) if selected_effort else None
-                if isinstance(depth_record, dict):
-                    record = {
-                        "index": depth_record["index"],
-                        "source": "aa",
-                        "as_of": depth_record.get("as_of"),
-                        "effort": depth_record.get("effort") or selected_effort,
-                    }
+                if effort_allowed:
+                    selected_effort = (
+                        effort
+                        if requested_effort != "default"
+                        else select_default_depth(cand, group)
+                    )
+                    depth_record = (
+                        group.get(selected_effort) if selected_effort else None
+                    )
+                    if isinstance(depth_record, dict):
+                        record = {
+                            "index": depth_record["index"],
+                            "source": "aa",
+                            "as_of": depth_record.get("as_of"),
+                            "effort": depth_record.get("effort") or selected_effort,
+                        }
             if record is None and catalog_depths is not None:
                 catalog_entry = catalog_depths.get(cand["id"])
                 if isinstance(catalog_entry, dict):
                     catalog_group = catalog_entry.get("depths")
                     if isinstance(catalog_group, dict):
                         measured = _ordered_depth_records(catalog_group)
-                        selected_effort = (
-                            effort
-                            if requested_effort != "default"
-                            else select_default_depth(cand, catalog_group)
-                        )
-                        depth_record = (
-                            catalog_group.get(selected_effort)
-                            if selected_effort
-                            else None
-                        )
-                        if isinstance(depth_record, dict):
-                            record = {
-                                "index": depth_record["index"],
-                                "source": "catalog",
-                                "as_of": depth_record.get("as_of"),
-                                "effort": depth_record.get("effort") or selected_effort,
-                            }
+                        if effort_allowed:
+                            selected_effort = (
+                                effort
+                                if requested_effort != "default"
+                                else select_default_depth(cand, catalog_group)
+                            )
+                            depth_record = (
+                                catalog_group.get(selected_effort)
+                                if selected_effort
+                                else None
+                            )
+                            if isinstance(depth_record, dict):
+                                record = {
+                                    "index": depth_record["index"],
+                                    "source": "catalog",
+                                    "as_of": depth_record.get("as_of"),
+                                    "effort": depth_record.get("effort")
+                                    or selected_effort,
+                                }
             reasoning = cand.get("reasoning")
             is_non_reasoning = (
                 isinstance(reasoning, dict) and reasoning.get("is_reasoning") is False
@@ -3587,7 +5065,12 @@ def resolve_quality(
             fallback_effort = (
                 effort if requested_effort != "default" else default_effort
             )
-            if record is None and is_non_reasoning and fallback_effort == "none":
+            if (
+                effort_allowed
+                and record is None
+                and is_non_reasoning
+                and fallback_effort == "none"
+            ):
                 bench = aa_by_id.get(base_model_id(cand["id"]))
                 intelligence = bench.get("intelligence_index") if bench else None
                 if intelligence is not None:
@@ -3640,35 +5123,53 @@ def resolve_quality(
                         "index": intelligence,
                         "source": "openrouter",
                         "as_of": bench.get("as_of"),
+                        # The OR trio is a single snapshot at the model's
+                        # non-reasoning state; the catalog contract labels
+                        # it "none".
+                        "effort": "none",
                     }
         if record is None:
-            # No effort-attributable record: surface an unlabeled AA
-            # measurement as a display-only reference. It never fills
-            # QUAL, and a resolved record makes it redundant.
-            reference = (
-                _depth_group(cand, unlabeled_lookup) if unlabeled_lookup else None
-            )
-            if reference is None and catalog_depths is not None:
+            # No effort-attributable record. The unlabeled AA row is the
+            # last tier: a default run uses its index (a real measurement
+            # with no effort label); an explicit run keeps it as a
+            # display-only reference. A present-but-None lookup key is an
+            # ambiguity and must not fall through to the catalog.
+            reference = None
+            from_lookup = False
+            if unlabeled_lookup:
+                found, candidate_reference = _lookup_group(cand, unlabeled_lookup)
+                if found:
+                    from_lookup = True
+                    reference = (
+                        candidate_reference
+                        if isinstance(candidate_reference, dict)
+                        else None
+                    )
+            if not from_lookup and catalog_depths is not None:
                 catalog_entry = catalog_depths.get(cand["id"])
                 if isinstance(catalog_entry, dict):
                     candidate_reference = catalog_entry.get("unlabeled")
                     if isinstance(candidate_reference, dict):
                         reference = candidate_reference
-            reference_index = (
+            reference_index = _unlabeled_index(
                 reference.get("index") if isinstance(reference, dict) else None
             )
-            if (
-                isinstance(reference_index, (int, float))
-                and not isinstance(reference_index, bool)
-                and math.isfinite(reference_index)
-            ):
+            if reference_index is not None:
                 cand["quality_unlabeled"] = {
-                    "index": float(reference_index),
+                    "index": reference_index,
                     "cost_per_task_usd": reference.get("cost_per_task_usd"),
                     "source": reference.get("source") or "aa",
                     "as_of": reference.get("as_of"),
                 }
-            continue
+                if requested_effort == "default":
+                    record = {
+                        "index": reference_index,
+                        "source": "aa" if from_lookup else "catalog",
+                        "as_of": reference.get("as_of"),
+                        "effort": None,
+                    }
+            if record is None:
+                continue
 
         # Drift: only meaningful when the winner is not OpenRouter itself.
         bench = aa_by_id.get(base_model_id(cand["id"])) or {}
@@ -3734,6 +5235,7 @@ def build_schedules(
     catalog_quality=None,
     *,
     depth_lookup=None,
+    unlabeled_lookup=None,
     catalog_depths=None,
     reasoning_by_id=None,
     requested_effort="default",
@@ -3747,40 +5249,47 @@ def build_schedules(
     (~ids) and malformed ids are excluded; :batch variants are included as
     distinct deals. Sorted by id.
 
-    Depth-aware mode (run() always supplies the AA depth lookup; an unkeyed
-    run supplies the catalog depth map and the published schedule entries)
-    follows spec 6.5:
+    Depth-aware mode (any lookup input or ``schedule_entries`` is not None;
+    run() always supplies the AA depth lookups) follows spec 6.5:
       0. ``schedule_entries`` (unkeyed runs): the published catalog's v6
-         schedules array is the source of truth for Deals. Whenever an
-         entry exists with a non-null quality AND a non-empty
-         ``quality_effort``, its quality and all three provenance fields
-         are copied VERBATIM (no run-level relabeling); requested_effort is
-         ignored because there is no depth list to re-select from. An entry
-         with no effort label is legacy/unknown (spec 6.5): its quality is
-         null and the lower tiers are skipped. A null-quality or absent
-         entry falls through to the tiers below.
+         schedules array is the source of truth for Deals. A default run
+         copies a non-null quality and its provenance verbatim, including a
+         null ``quality_effort`` (a promoted unlabeled measurement); an
+         explicit run copies only an entry with a known effort, otherwise it
+         falls through to the depth tiers. A known-effort entry ignores
+         ``requested_effort`` because there is no depth list to re-select
+         from.
       1. AA depth lookup at the highest-scoring selectable effort for a
          default run, or exactly ``requested_effort`` -- keyed runs only.
       2. Catalog depth map by the same selection rule when AA has no record;
          unkeyed runs use that source without merging its records with AA.
       3. Catalog main-quality map, only when the record carries an effort
-         (a record without one is legacy/unknown: quality stays null).
+         (a null-effort record is handled by tier 5).
       4. OpenRouter's benchmark trio, only for a model known to be
          non-reasoning (``is_reasoning`` False) at effort "none", when the
          run requests ``default`` (whose effective default is ``none``) or
          explicitly requests ``none``. An explicit request for another
          effort never borrows the unscoped trio. Reasoning models never fall
          through because the trio has no effort label for the measurement.
+      5. The unlabeled AA row (default runs only): ``unlabeled_lookup``
+         (keyed) or ``catalog_depths[id]["unlabeled"]`` (unkeyed), after the
+         OR trio so a known-effort trio always wins. A present-but-None
+         lookup key is an ambiguity and blocks the catalog fallback.
     Default selection at tiers 1-2 considers finite records supported by
     the live reasoning metadata; equal scores prefer deeper effort. Explicit
     selection remains strict, and another effort is never substituted.
 
-    The legacy path (both new inputs None) keeps the pre-depth fallback
+    The legacy path (all lookup inputs None) keeps the pre-depth fallback
     chain: candidate record, hydrated catalog, then the OR trio. Every row
     carries ``quality_effort`` (string or null) alongside the winning
     record's provenance (quality_source/quality_as_of).
     """
-    depth_mode = depth_lookup is not None or catalog_depths is not None
+    depth_mode = (
+        depth_lookup is not None
+        or catalog_depths is not None
+        or unlabeled_lookup is not None
+        or schedule_entries is not None
+    )
     entries = []
     for model in models:
         model_id = model.get("id") or ""
@@ -3811,26 +5320,29 @@ def build_schedules(
         quality_source = None
         quality_as_of = None
         quality_effort = None
+        reasoning = (reasoning_by_id or {}).get(model_id)
+        if not isinstance(reasoning, dict):
+            reasoning = None
         schedule_entry = (schedule_entries or {}).get(model_id)
         if (
             isinstance(schedule_entry, dict)
             and schedule_entry.get("quality") is not None
+            and (schedule_entry.get("quality_effort") or requested_effort == "default")
         ):
-            effort_label = schedule_entry.get("quality_effort")
-            if isinstance(effort_label, str) and effort_label:
-                # Unkeyed source of truth: recorded provenance verbatim.
-                quality = schedule_entry.get("quality")
-                quality_source = schedule_entry.get("quality_source")
-                quality_as_of = schedule_entry.get("quality_as_of")
-                quality_effort = effort_label
-            # else: a recorded entry with no effort label is legacy/unknown
-            # (spec 6.5): its quality is null, and the lower tiers are
-            # skipped rather than guessing from an unscoped OR snapshot.
+            # Unkeyed source of truth: recorded provenance verbatim. A null
+            # quality_effort is a promoted unlabeled measurement and is
+            # copied only in a default run.
+            quality = schedule_entry.get("quality")
+            quality_source = schedule_entry.get("quality_source")
+            quality_as_of = schedule_entry.get("quality_as_of")
+            quality_effort = schedule_entry.get("quality_effort") or None
         elif depth_mode:
-            reasoning = (reasoning_by_id or {}).get(model_id)
-            if not isinstance(reasoning, dict):
-                reasoning = None
             default_effort = (reasoning or {}).get("default_effort")
+            effort_allowed = (
+                requested_effort == "default"
+                or supports_effort(reasoning, requested_effort)
+                or requested_effort == default_effort
+            )
             effort = (
                 requested_effort if requested_effort != "default" else default_effort
             )
@@ -3839,24 +5351,25 @@ def build_schedules(
                 "reasoning": reasoning,
             }
             # Tier 1: AA depth lookup (keyed runs).
-            group = _depth_group(model, depth_lookup) if depth_lookup else None
-            selected_effort = (
-                effort
-                if requested_effort != "default"
-                else select_default_depth(candidate, group)
-            )
-            record = (
-                group.get(selected_effort)
-                if group is not None and selected_effort
-                else None
-            )
-            if isinstance(record, dict):
-                quality = record.get("index")
-                quality_source = "aa"
-                quality_as_of = record.get("as_of")
-                quality_effort = record.get("effort") or selected_effort
+            if effort_allowed:
+                group = _depth_group(model, depth_lookup) if depth_lookup else None
+                selected_effort = (
+                    effort
+                    if requested_effort != "default"
+                    else select_default_depth(candidate, group)
+                )
+                record = (
+                    group.get(selected_effort)
+                    if group is not None and selected_effort
+                    else None
+                )
+                if isinstance(record, dict):
+                    quality = record.get("index")
+                    quality_source = "aa"
+                    quality_as_of = record.get("as_of")
+                    quality_effort = record.get("effort") or selected_effort
             # Tier 2: catalog depth map, consulted only when AA has no record.
-            if quality is None and catalog_depths is not None:
+            if quality is None and effort_allowed and catalog_depths is not None:
                 catalog_entry = catalog_depths.get(model_id)
                 if isinstance(catalog_entry, dict):
                     group = catalog_entry.get("depths")
@@ -3873,18 +5386,40 @@ def build_schedules(
                             quality_as_of = record.get("as_of")
                             quality_effort = record.get("effort") or selected_effort
             # Tier 3: catalog main-quality map (unkeyed runs). A record with
-            # no quality_effort is legacy/unknown: null, never a guess.
-            if quality is None and catalog_quality is not None:
+            # no quality_effort is handled by tier 5, never guessed here; an
+            # explicit run never borrows a different effort; on a default run,
+            # the recorded effort must still be supported by live reasoning.
+            if quality is None and effort_allowed and catalog_quality is not None:
                 catalog_record = catalog_quality.get(model_id)
-                if isinstance(catalog_record, dict) and catalog_record.get("effort"):
+                record_effort = (
+                    catalog_record.get("effort")
+                    if isinstance(catalog_record, dict)
+                    else None
+                )
+                default_record_allowed = (
+                    reasoning is None
+                    or not _has_usable_reasoning_meta(reasoning)
+                    or reasoning.get("supported_efforts") is None
+                    or supports_effort(reasoning, record_effort)
+                    or record_effort == default_effort
+                )
+                if (
+                    isinstance(catalog_record, dict)
+                    and record_effort
+                    and (
+                        (requested_effort == "default" and default_record_allowed)
+                        or record_effort == requested_effort
+                    )
+                ):
                     quality = catalog_record.get("index")
                     quality_source = "catalog"
                     quality_as_of = catalog_record.get("as_of")
-                    quality_effort = catalog_record.get("effort")
+                    quality_effort = record_effort
             # Tier 4: OR trio is eligible only for known non-reasoning models
             # when this run requests default (effective none) or explicit none.
             if (
                 quality is None
+                and effort_allowed
                 and reasoning is not None
                 and reasoning.get("is_reasoning") is False
                 and (
@@ -3898,6 +5433,35 @@ def build_schedules(
                     quality_source = "openrouter"
                     quality_as_of = benchmark.get("as_of")
                     quality_effort = "none"
+            # Tier 5: unlabeled AA, default runs only, after the OR trio so a
+            # known-effort trio always wins. A present-but-None lookup key is
+            # an ambiguity and blocks the catalog fallback.
+            if quality is None and requested_effort == "default":
+                reference = None
+                from_lookup = False
+                if unlabeled_lookup:
+                    found, candidate_reference = _lookup_group(model, unlabeled_lookup)
+                    if found:
+                        from_lookup = True
+                        reference = (
+                            candidate_reference
+                            if isinstance(candidate_reference, dict)
+                            else None
+                        )
+                if not from_lookup and catalog_depths is not None:
+                    catalog_entry = catalog_depths.get(model_id)
+                    if isinstance(catalog_entry, dict):
+                        candidate_reference = catalog_entry.get("unlabeled")
+                        if isinstance(candidate_reference, dict):
+                            reference = candidate_reference
+                reference_index = _unlabeled_index(
+                    reference.get("index") if isinstance(reference, dict) else None
+                )
+                if reference_index is not None:
+                    quality = reference_index
+                    quality_source = "aa" if from_lookup else "catalog"
+                    quality_as_of = reference.get("as_of")
+                    quality_effort = None
         else:
             # Legacy path: candidate record, hydrated catalog, OR trio.
             record = quality_by_id.get(model_id)
@@ -3925,6 +5489,7 @@ def build_schedules(
                     quality_source = None
                     quality_as_of = None
         name = model.get("name") or model_id
+        preferred = compute_preferred_effort(reasoning, quality, quality_effort)
         entries.append(
             {
                 "id": model_id,
@@ -3936,6 +5501,7 @@ def build_schedules(
                 "quality_source": quality_source,
                 "quality_as_of": quality_as_of,
                 "quality_effort": quality_effort,
+                **preferred,
                 "score": balanced_by_id.get(model_id),
                 "max_discount": eff["max_discount"],
                 "sched_note": fmt_sched_note(eff["max_discount"]),
@@ -4049,9 +5615,64 @@ def off_peak_deals(schedules, limit=10):
     return rows[:limit]
 
 
+def deals_beat_quoted_baseline(schedules, candidates):
+    """Drop a ranked candidate's deal when it is pricier than its quote.
+
+    Schedules come from the models-API standard price, while a candidate's
+    quote is the live baseline endpoint. A stale or differently-hosted
+    schedule can therefore advertise "50% off" at a price above the quote
+    the table already shows; listing that as a deal is misleading. Deals for
+    models outside the ranked pool have no comparable quote and stay.
+    """
+    quoted = {
+        cand["id"]: cand["blended"]
+        for cand in candidates
+        if isinstance(cand.get("blended"), (int, float))
+    }
+    kept = []
+    for row in schedules:
+        quote = quoted.get(row.get("id"))
+        offpeak = (row.get("offpeak") or {}).get("blended_per_1m")
+        if quote is not None and isinstance(offpeak, (int, float)) and offpeak >= quote:
+            continue
+        kept.append(row)
+    return kept
+
+
 # ---------------------------------------------------------------------------
 # Filtering and scoring
 # ---------------------------------------------------------------------------
+
+
+def zdr_eligible(model_id, zdr_ids, zdr_strict_ids, zdr_sr_ids, mode) -> bool:
+    """True iff the model survives the ZDR gate under ``mode``.
+
+    ``zdr_ids`` is every model with a ZDR-list endpoint; ``zdr_strict_ids`` the
+    subset with at least one endpoint whose ``safety_retention`` is exactly
+    False; ``zdr_sr_ids`` the subset with at least one endpoint whose
+    ``safety_retention`` is exactly True. A model in neither of the latter two
+    has an unknown retention status and is never admitted by ``none`` or
+    ``google`` (fail closed). A model absent from ``zdr_ids`` never qualifies.
+    ``none`` admits the strict subset only; ``google`` also admits an
+    explicitly Safety Retention model whose author is Google, mirroring
+    OpenRouter's per-model-group guardrail split; ``all`` admits anything
+    listed, as before this distinction existed.
+    """
+    if not isinstance(model_id, str):
+        return False
+    if mode not in SAFETY_RETENTION_MODES:
+        raise ValueError(f"unknown safety retention mode: {mode!r}")
+    if model_id not in (zdr_ids or set()):
+        return False
+    if mode == "all" or model_id in (zdr_strict_ids or set()):
+        return True
+    if mode == "google":
+        return (
+            model_id in (zdr_sr_ids or set())
+            and "/" in model_id
+            and model_id.partition("/")[0] == GOOGLE_AUTHOR
+        )
+    return False
 
 
 def build_candidates(
@@ -4060,11 +5681,20 @@ def build_candidates(
     discounts,
     zdr_ids,
     filtered_out=None,
+    *,
+    zdr_strict_ids=None,
+    zdr_sr_ids=None,
     reasoning_by_id: dict[str, dict] | None = None,
 ):
     now = time.time()
     require_tools = not args.no_require_tools
     requested_effort = getattr(args, "reasoning_effort", "default")
+    # Fail closed: a caller that does not supply the retention split cannot
+    # prove any listed model is strict, so none of them qualifies under the
+    # default mode. Callers that know the set is strict pass it explicitly.
+    zdr_strict_ids = zdr_strict_ids or set()
+    zdr_sr_ids = zdr_sr_ids or set()
+    safety_mode = getattr(args, "safety_retention", "none")
     dropped = {}
     candidates = []
 
@@ -4074,15 +5704,18 @@ def build_candidates(
             return
         # Empty/malformed ids would fail the site validator's filtered-id
         # rule, so they stay counted in dropped only.
-        if not model_id or "/" not in model_id:
+        if not isinstance(model_id, str) or not model_id or "/" not in model_id:
             return
         filtered_out.append(
             {"id": model_id, "name": name or model_id, "reasons": [reason]}
         )
 
     for model in models:
-        model_id = model.get("id") or ""
-        if "/" not in model_id:
+        raw_id = model.get("id")
+        model_id = raw_id if isinstance(raw_id, str) else ""
+        # ~ids are OpenRouter virtual router aliases: /endpoints returns []
+        # for them, and they are never callable model ids.
+        if "/" not in model_id or model_id.startswith("~"):
             drop("malformed id", model_id, model.get("name"))
             continue
         context = coerce_int(model.get("context_length"), 0)
@@ -4135,13 +5768,21 @@ def build_candidates(
         if not args.include_batch and model_id.endswith(":batch"):
             drop("batch", model_id, model.get("name"))
             continue
+        # The frontend discount belongs to a featured endpoint, not the
+        # quote; --discount is applied after endpoint pricing.
         discount = (discounts or {}).get(model_id)
-        if args.discount and not has_discount(discount):
-            drop("no discount", model_id, model.get("name"))
-            continue
-        if not args.no_zdr and model_id not in (zdr_ids or set()):
-            drop("not ZDR", model_id, model.get("name"))
-            continue
+        if not args.no_zdr:
+            if model_id not in (zdr_ids or set()):
+                drop("not ZDR", model_id, model.get("name"))
+                continue
+            # Listed, but its only ZDR-list endpoints may be Safety Retention
+            # ones: a narrower reason than "not ZDR", because the model is in
+            # the list and only the mode keeps it out.
+            if not zdr_eligible(
+                model_id, zdr_ids, zdr_strict_ids, zdr_sr_ids, safety_mode
+            ):
+                drop("safety retention", model_id, model.get("name"))
+                continue
         modality = (model.get("architecture") or {}).get("modality") or ""
         output_modality = (
             modality.split("->")[-1].strip() if "->" in modality else "text"
@@ -4240,6 +5881,12 @@ def build_candidates(
                 "created": created,
                 "tool_calling": tool_calling,
                 "zdr": None if args.no_zdr else model_id in (zdr_ids or set()),
+                "safety_retention": (
+                    None
+                    if args.no_zdr
+                    else model_id in (zdr_sr_ids or set())
+                    and model_id not in (zdr_strict_ids or set())
+                ),
                 "expired": expired,
                 "reasoning": reasoning,
                 "default_effort": (reasoning or {}).get("default_effort"),
@@ -4294,7 +5941,12 @@ def compute_scores(candidates, args, quality_by_id):
             cand["quality_score"] = max(
                 0.0, min(1.0, cand["quality"] / args.quality_ref)
             )
+        # The quoted endpoint may advertise less context than the catalog
+        # ceiling; score the context the user can actually use.
+        baseline_context = cand.get("baseline_context")
         context = cand["context"]
+        if type(baseline_context) is int and 0 < baseline_context < context:
+            context = baseline_context
         cand["context_score"] = (
             max(0.0, min(1.0, math.log(context / floor_ctx) / ctx_span))
             if context > floor_ctx
@@ -4401,11 +6053,14 @@ def _display_default_effort(cand):
 
 
 def _published_unlabeled_record(cand):
-    """The display-only unlabeled AA reference, normalized for publication.
+    """The unlabeled AA measurement, normalized for publication.
 
     None when the candidate has no such reference. The record keeps the
     depth record's shape minus ``effort``: it was measured without one, so
-    publishing an effort label here would be a lie.
+    publishing an effort label here would be a lie. It is the measurement
+    record and the only carrier of AA's $/task; when it supplies ``quality``,
+    the main record carries ``effort: None`` and this block remains the
+    reference.
     """
     record = cand.get("quality_unlabeled")
     if not isinstance(record, dict):
@@ -4418,32 +6073,90 @@ def _published_unlabeled_record(cand):
     }
 
 
-def _published_reasoning_block(cand):
-    """The six published reasoning keys plus the measured depth records.
+def _candidate_reasoning(cand):
+    """Normalized internal reasoning dict for a candidate (with cand-level fallbacks)."""
+    raw = cand.get("reasoning")
+    reasoning = dict(raw) if isinstance(raw, dict) else {}
+    if "default_effort" not in reasoning and cand.get("default_effort") is not None:
+        reasoning["default_effort"] = cand.get("default_effort")
+    if (
+        "supported_efforts" not in reasoning
+        and cand.get("supported_efforts") is not None
+    ):
+        reasoning["supported_efforts"] = list(cand.get("supported_efforts") or [])
+    return reasoning
+
+
+def _build_reasoning_payload(
+    reasoning: dict | None,
+    depths: list,
+    unlabeled: dict | None,
+    quality,
+    quality_effort: str | None,
+) -> dict:
+    """Shared reasoning-block serializer for catalog, filtered, and JSON.
 
     ``is_reasoning`` is an internal flag: neither catalog v6 nor spec §8.4
-    publishes it, so it never appears here. ``aa_unlabeled`` is the
-    display-only AA reference (index with no effort label); it is null
-    when AA measured every row at a known effort.
+    publishes it, so it never appears here. ``aa_unlabeled`` is the unlabeled
+    AA measurement (index with no effort label) and the row's AA $/task; it
+    is null when AA measured every row at a known effort. ``preferred_effort``,
+    ``effort_basis``, and ``highest_supported`` come from the one canonical
+    helper so every surface stays identical.
     """
-    reasoning = cand.get("reasoning") or {}
+    r = reasoning if isinstance(reasoning, dict) else {}
+    preferred = compute_preferred_effort(r if r else None, quality, quality_effort)
     return {
-        "default_effort": reasoning.get("default_effort"),
-        "supported_efforts": reasoning.get("supported_efforts") or [],
-        "default_enabled": reasoning.get("default_enabled"),
-        "mandatory": reasoning.get("mandatory"),
-        "supports_max_tokens": reasoning.get("supports_max_tokens"),
-        "depths": cand.get("reasoning_depths") or [],
-        "aa_unlabeled": _published_unlabeled_record(cand),
+        "default_effort": r.get("default_effort"),
+        "supported_efforts": list(r.get("supported_efforts") or []),
+        "default_enabled": r.get("default_enabled"),
+        "mandatory": r.get("mandatory"),
+        "supports_max_tokens": r.get("supports_max_tokens"),
+        "preferred_effort": preferred["preferred_effort"],
+        "effort_basis": preferred["effort_basis"],
+        "highest_supported": preferred["highest_supported"],
+        "depths": depths,
+        "aa_unlabeled": unlabeled,
     }
+
+
+def _published_reasoning_block(cand):
+    """Published reasoning block for a scored candidate."""
+    reasoning = _candidate_reasoning(cand)
+    quality_effort = (cand.get("quality_record") or {}).get("effort")
+    return _build_reasoning_payload(
+        reasoning,
+        cand.get("reasoning_depths") or [],
+        _published_unlabeled_record(cand),
+        cand.get("quality"),
+        quality_effort,
+    )
+
+
+def _has_unlabeled_aa(cand) -> bool:
+    """True when cand carries a finite display-only unlabeled AA index."""
+    rec = cand.get("quality_unlabeled")
+    if not isinstance(rec, dict):
+        return False
+    idx = rec.get("index")
+    if not isinstance(idx, (int, float)) or isinstance(idx, bool):
+        return False
+    try:
+        return math.isfinite(float(idx))
+    except OverflowError:
+        return False
 
 
 def fmt_depth(cand) -> str:
     """DEPTH cell: the effort QUAL was measured at; ``*`` is informational."""
-    effort = (cand.get("quality_record") or {}).get("effort")
-    if not effort:
-        return "-"
-    return f"{effort}*" if effort == _display_default_effort(cand) else effort
+    record = cand.get("quality_record") or {}
+    if "effort" in record:
+        effort = record["effort"]
+        if not effort:
+            return "unknown"
+        return f"{effort}*" if effort == _display_default_effort(cand) else effort
+    # Explicit run: the unlabeled measurement is a display-only reference,
+    # so DEPTH still says unknown even though QUAL stays blank.
+    return "unknown" if _has_unlabeled_aa(cand) else "-"
 
 
 def fmt_prec(cand) -> str:
@@ -4680,14 +6393,17 @@ LEGENDS = {
             "QUALITY",
             [
                 "AA intelligence index at the model's best measured selectable depth",
-                '({d:default}; {c:--reasoning-effort} overrides); {d:"-"} = unknown, scores 0',
+                "(or an AA measurement with no effort label, used in a default run);",
+                '({d:default}; {c:--reasoning-effort} overrides); {d:"-"} = no AA measurement at all, scores 0',
             ],
         ),
         (
             "DEPTH",
             [
                 'reasoning effort QUAL was measured at; {y:"*"} = OpenRouter\'s default (informational)',
-                "{d:-} = no known effort; {c:--depths} shows the depth detail",
+                '{d:"-"} = no AA measurement at all; {c:--depths} shows the depth detail',
+                "{d:unknown} = AA measured without an effort label; it fills QUAL in a",
+                "default run (not selectable; {c:--depths} marks the recommended target)",
             ],
         ),
         (
@@ -4725,9 +6441,12 @@ LEGENDS = {
             "QUALITY",
             [
                 "AA intelligence index at the model's best measured selectable depth",
-                "{d:'-'} = unknown, scores 0",
-                "suffix after · names the effort used for QUAL; this view has no",
-                'DEPTH column or {y:"*"} marker',
+                "(or an AA measurement with no effort label, used in a default run);",
+                '{d:"-"} = no AA measurement at all, scores 0',
+                "{d:NN.N · unknown} = QUAL measured without an effort label",
+                "(a selectable effort may score differently; see {c:--depths})",
+                "suffix after · names the effort used for QUAL (or {d:unknown});",
+                'this view has no DEPTH column or {y:"*"} marker',
             ],
         ),
         (
@@ -4761,11 +6480,17 @@ def display_text(value) -> str:
 
 
 def table_cells(cand, rank):
-    effort = (cand.get("quality_record") or {}).get("effort")
+    record = cand.get("quality_record") or {}
+    effort = record.get("effort")
     quality_cell = fmt_quality(cand["quality"])
-    if effort and cand["quality"] is not None:
-        # Simple view has no DEPTH column; the effort rides on QUALITY.
-        quality_cell += f" · {effort}"
+    if cand["quality"] is not None:
+        if effort:
+            # Simple view has no DEPTH column; the effort rides on QUALITY.
+            quality_cell += f" · {effort}"
+        elif "effort" in record:
+            quality_cell += " · unknown"
+    elif _has_unlabeled_aa(cand):
+        quality_cell = "- · unknown"
     return {
         "RANK": str(rank),
         "MODEL": display_text(cand["id"]),
@@ -4851,7 +6576,9 @@ def print_table(
                     body = style.green(body)
             elif rank == 1:
                 body = style.green(body)
-            elif col in ("QUAL", "QUALITY") and row[col] == "-":
+            elif col in ("QUAL", "QUALITY") and row[col] in ("-", "- · unknown"):
+                body = style.dim(body)
+            elif col == "DEPTH" and row[col] == "unknown":
                 body = style.dim(body)
             cells.append(body + (style.yellow("!") if risk_marker else ""))
         print("  ".join(cells))
@@ -4901,7 +6628,23 @@ DEALS_COLUMNS = (
 DEALS_LEGEND = (
     ("OFF-PEAK", "largest scheduled discount vs the standard rate"),
     ("SCHEDULE", "when the discounted rate applies (UTC)"),
+    (
+        "QUAL",
+        "AA intelligence index and the effort behind it ({d:unknown} = no effort label)",
+    ),
 )
+
+
+def _deal_quality_cell(row: dict) -> str:
+    quality = row["quality"]
+    if quality is None:
+        return "-"
+    effort = row.get("quality_effort")
+    if effort:
+        return f"{fmt_quality(quality)} · {effort}"
+    if "quality_effort" in row:
+        return f"{fmt_quality(quality)} · unknown"
+    return fmt_quality(quality)
 
 
 def print_deals(rows, style=None, bare=False):
@@ -4916,7 +6659,7 @@ def print_deals(rows, style=None, bare=False):
             "MODEL": display_text(row["id"]),
             "OFF-PEAK": row["sched_note"],
             "SCHEDULE": row["sched_detail"] or "--",
-            "QUAL": fmt_quality(row["quality"]),
+            "QUAL": _deal_quality_cell(row),
             "$IN/M": fmt_price(row["offpeak"]["input_per_1m"]),
             "$OUT/M": fmt_price(row["offpeak"]["output_per_1m"]),
             "CTX": fmt_context(row["context"]),
@@ -4994,10 +6737,16 @@ DEPTH_LEGEND = (
     ),
     ("OR $/M", ["constant across depths (the title line's per-listing price)"]),
     (
-        "(no label)",
+        "unknown",
         [
-            "an AA index measured without an effort label is a reference",
-            "only; it never fills QUAL",
+            "AA index measured without an effort label; fills QUAL in a default run, not selectable",
+        ],
+    ),
+    (
+        "{c:→}",
+        [
+            "recommended target for the scored quality; assumed when the",
+            "measurement has no effort label",
         ],
     ),
 )
@@ -5007,10 +6756,10 @@ def print_depth_detail(top, style=None):
     """Per-model AA depth detail: measured scores and selectable variants.
 
     One block per model in the given (rank) order, listing the union of
-    OpenRouter-supported and AA-measured efforts, deepest first. Models with
-    no measured depths get a single ``no AA depth data`` line, unless AA
-    measured them without an effort label: that index is shown with a
-    reference-only caveat instead. Display only: AA $/task never enters the
+    OpenRouter-supported and AA-measured efforts, deepest first, followed by an
+    ``unknown`` row when AA measured the model without an effort label. Models
+    with no supported efforts, measured depths, or unlabeled AA reference get a
+    single ``no AA depth data`` line. Display only: AA $/task never enters the
     weighted score.
     """
     if not top:
@@ -5033,30 +6782,10 @@ def print_depth_detail(top, style=None):
         except ValueError:
             return (len(AA_EFFORT_ORDER), effort or "")
 
-    def unlabeled_note(record):
-        """One line for an AA index measured without an effort label.
-
-        Display only: the number cannot fill QUAL, so the note says what it
-        is and warns that a selectable effort may score differently.
-        """
-        if not isinstance(record, dict):
-            return None
-        index = finite(record.get("index"))
-        if index is None:
-            return None
-        cost = finite(record.get("cost_per_task_usd"))
-        text = f"AA index {index:.1f} without an effort label"
-        if cost is not None:
-            text += f" (AA ${cost:.2f} per task)"
-        return (
-            text + "; reference only, may not be the quality you get at a "
-            "selectable effort."
-        )
-
     blocks = []
     for rank, cand in enumerate(top, 1):
-        reasoning = cand.get("reasoning") or {}
-        supported = list(reasoning.get("supported_efforts") or [])
+        reasoning_meta = _candidate_reasoning(cand)
+        supported = list(reasoning_meta.get("supported_efforts") or [])
         records = [
             record
             for record in (cand.get("reasoning_depths") or [])
@@ -5064,11 +6793,11 @@ def print_depth_detail(top, style=None):
         ]
         measured = {record["effort"]: record for record in records}
         default = _display_default_effort(cand)
-        is_non_reasoning = reasoning.get("is_reasoning") is False
+        is_non_reasoning = reasoning_meta.get("is_reasoning") is False
         # A non-mandatory single-state model exposes only the "none" toggle.
         single_state_none = (
-            reasoning.get("is_reasoning") is True
-            and reasoning.get("mandatory") is not True
+            reasoning_meta.get("is_reasoning") is True
+            and reasoning_meta.get("mandatory") is not True
             and not supported
         )
         default_cost = (
@@ -5076,6 +6805,11 @@ def print_depth_detail(top, style=None):
             if default
             else None
         )
+        preferred = compute_preferred_effort(
+            reasoning_meta if reasoning_meta else None,
+            cand.get("quality"),
+            (cand.get("quality_record") or {}).get("effort"),
+        )["preferred_effort"]
         efforts = sorted(set(supported) | set(measured), key=order)
         rows = []
         for effort in efforts:
@@ -5098,13 +6832,32 @@ def print_depth_detail(top, style=None):
             if cost and default_cost:
                 value = cost / default_cost
                 ratio = f"{value:.1f}x" if value >= 1 else f"{value:.2f}x"
+            effort_label = f"{effort}*" if effort == default else effort
+            if effort == preferred:
+                effort_label += " →"
             rows.append(
                 [
-                    f"{effort}*" if effort == default else effort,
+                    effort_label,
                     "-" if index is None else f"{index:.1f}",
                     "-" if cost is None else f"{cost:.2f}",
                     ratio,
                     select,
+                ]
+            )
+        unlabeled = cand.get("quality_unlabeled")
+        u_index = (
+            finite(unlabeled.get("index")) if isinstance(unlabeled, dict) else None
+        )
+        has_unlabeled = u_index is not None
+        if has_unlabeled:
+            u_cost = finite(unlabeled.get("cost_per_task_usd"))
+            rows.append(
+                [
+                    "unknown",
+                    f"{u_index:.1f}",
+                    "-" if u_cost is None else f"{u_cost:.2f}",
+                    "-",
+                    "- not selectable",
                 ]
             )
         has_measured = any(
@@ -5116,7 +6869,8 @@ def print_depth_detail(top, style=None):
                 "cand": cand,
                 "default": default,
                 "rows": rows,
-                "has_records": bool(records),
+                "has_table": bool(rows),
+                "has_unlabeled": has_unlabeled,
                 "missing_default": (
                     bool(default)
                     and default in efforts
@@ -5152,11 +6906,18 @@ def print_depth_detail(top, style=None):
     def emit_row(row):
         out = []
         for index, (cell, padded) in enumerate(zip(row, pad_cells(row))):
-            if index == 0 and cell.endswith("*"):
-                # The default-effort marker is a symbol marker (yellow),
-                # like the main legend's.
-                body = padded[: len(cell) - 1]
-                out.append(body + style.yellow("*") + padded[len(cell) :])
+            if index == 0 and (cell.endswith("*") or cell.endswith(" →")):
+                # The default-effort marker is yellow; the recommended-target
+                # arrow is cyan. Both stay outside the right padding.
+                suffix_pad = padded[len(cell) :]
+                arrow = ""
+                core = cell
+                if core.endswith(" →"):
+                    arrow = " " + style.cyan("→")
+                    core = core[:-2]
+                if core.endswith("*"):
+                    core = core[:-1] + style.yellow("*")
+                out.append(core + arrow + suffix_pad)
             elif index in value_columns and cell.strip() == "-":
                 out.append(style.dim(padded))
             else:
@@ -5170,16 +6931,12 @@ def print_depth_detail(top, style=None):
         cand = block["cand"]
         pricing = f"OR ${cand['price_in']:.2f} in / ${cand['price_out']:.2f} out per 1M"
         print(
-            f"#{block['rank']} {style.bold(cand['id'])}   "
+            f"#{block['rank']} {style.bold(display_text(cand['id']))}   "
             f"{style.dim(pricing)}   "
             f"{style.dim('default:')} {block['default'] or '-'}"
         )
-        note = unlabeled_note(cand.get("quality_unlabeled"))
-        if note:
-            print("   " + style.dim(note))
-        if not block["has_records"]:
-            if not note:
-                print("   " + style.dim("no AA depth data"))
+        if not block["has_table"]:
+            print("   " + style.dim("no AA depth data"))
             continue
         if block["missing_default"]:
             print(f"   AA has no {block['default']} record for this model.")
@@ -5187,12 +6944,25 @@ def print_depth_detail(top, style=None):
         emit_rule()
         for row in block["rows"]:
             emit_row(row)
+        if block["has_unlabeled"]:
+            print(
+                "   "
+                + style.dim(
+                    "unknown = measured without an effort label; it fills QUAL in a default run, "
+                    "but may not match a selectable effort."
+                )
+            )
 
     print()
     width = max(len(legend_plain(term)) for term, _ in DEPTH_LEGEND)
     for term, lines in DEPTH_LEGEND:
-        label = legend_plain(term).ljust(width)
-        print(style.bold(label) + "  " + render_legend(lines[0], style))
+        pad = " " * (width - len(legend_plain(term)))
+        rendered_term = (
+            render_legend(term, style) + pad
+            if LEGEND_MARKER_RE.search(term)
+            else style.bold(legend_plain(term).ljust(width))
+        )
+        print(rendered_term + "  " + render_legend(lines[0], style))
         for extra in lines[1:]:
             print(" " * (width + 2) + render_legend(extra, style))
 
@@ -5217,90 +6987,209 @@ def print_best(top, args):
     print(display_text(model_id))
 
 
+def _json_row(cand):
+    reasoning_block = _published_reasoning_block(cand)
+    return {
+        "model": cand["id"],
+        "opencode_model": opencode_model_id(cand["id"]),
+        "name": cand["name"],
+        "score": round(cand["score"], 4),
+        "quality_index": cand["quality"],
+        # Provenance block, verbatim from the quality record resolved
+        # in compute_scores: the winning tier's source and as_of plus
+        # the drift check against OpenRouter's benchmarks. Rows without
+        # a record (pre-endpoint test paths) degrade to None.
+        "quality_source": (cand.get("quality_record") or {}).get("source"),
+        "quality_as_of": (cand.get("quality_record") or {}).get("as_of"),
+        "quality_drift": (cand.get("quality_record") or {}).get("drift"),
+        "quality_or_index": (cand.get("quality_record") or {}).get("or_index"),
+        "quality_or_as_of": (cand.get("quality_record") or {}).get("or_as_of"),
+        # The effort the quality record was measured at. A null value
+        # means either a measured-but-unlabeled record (identified by
+        # reasoning.aa_unlabeled) or a pre-depth legacy record; it is no
+        # longer always "no record".
+        "quality_effort": (cand.get("quality_record") or {}).get("effort"),
+        # The model's effective default effort, duplicated at top level:
+        # data.json rows must keep it after the nested reasoning block is
+        # dropped downstream. Same resolver as the DEPTH cell.
+        "default_effort": _display_default_effort(cand),
+        "preferred_effort": reasoning_block["preferred_effort"],
+        "effort_basis": reasoning_block["effort_basis"],
+        "highest_supported": reasoning_block["highest_supported"],
+        # The published reasoning fields plus the measured depth records;
+        # the internal is_reasoning flag never leaves the process.
+        "reasoning": reasoning_block,
+        "input_usd_per_m": round(cand["price_in"], 6),
+        "output_usd_per_m": round(cand["price_out"], 6),
+        "blended_usd_per_m": round(cand["blended"], 6),
+        "discount": round(cand["discount"], 4)
+        if has_discount(cand["discount"])
+        else None,
+        # Display string from the DISC column's formatter, so the site
+        # shows exactly what the CLI prints instead of re-rounding.
+        "discount_pct": fmt_discount(cand["discount"]),
+        # Tier/schedule fields follow the same precedent: the strings the
+        # site shows are these, never re-formatted downstream.
+        "pricing_tier_prompt_tokens": cand["tier_prompt_tokens"],
+        "base_input_usd_per_m": round(cand["base_price_in"], 6),
+        "base_output_usd_per_m": round(cand["base_price_out"], 6),
+        "tier_note": cand["tier_note"],
+        "sched_note": cand["sched_note"],
+        "sched_detail": cand["sched_detail"],
+        "time_schedule": (
+            cand["sched_note"] + " " + cand["sched_detail"]
+            if cand["sched_detail"]
+            else cand["sched_note"]
+        ),
+        "context_tokens": cand["context"],
+        "age_days": round(cand["age_days"], 1)
+        if cand["age_days"] is not None
+        else None,
+        # Additive keys (Task 9's ROW_KEYS extension pins this exact
+        # key set and order). Risk/spread come from the annotations
+        # block; session_cost_usd is run()'s per-candidate slice of the
+        # Task 7 envelope, shown for the display turn range (run()
+        # attaches it before any output path). Candidates that never
+        # went through either stage (historical test paths) degrade to
+        # null, as does a model the dataset covers only in other turn
+        # ranges.
+        "default_precision": cand.get("default_precision"),
+        "risk_flag": (cand.get("annotations") or {}).get("risk_flag"),
+        "price_spread": (cand.get("annotations") or {}).get("price_spread"),
+        "session_cost_usd": (cand.get("session_cost") or {}).get(
+            SESSION_COST_DISPLAY_TURN_RANGE
+        ),
+        # The cheapest-sub-default note, exactly as the CLI prints it
+        # (Task 11 shows it verbatim). Emit-first: Task 9's ROW_KEYS
+        # pins this key last; pre-endpoint candidates degrade to None.
+        "quant_note": fmt_quant_note(cand.get("annotations")),
+        # Additive quote-retention fact for the site's ZDR/SR badge:
+        # the quoted endpoint's own ZDR-list status, never the
+        # model-level flag. None when no policy was available.
+        "zdr_status": cand.get("zdr_status"),
+        # One extra row key AFTER quant_note -- steering is NOT in
+        # ROW_KEYS. build_site_data's row check is missing-key-only, so
+        # extras pass through (tier_note precedent) and the site
+        # ignores it. The OpenRouter provider routing object (design
+        # section 4.7) the plugin contract reads; pre-endpoint
+        # candidates degrade to None.
+        "steering": cand.get("steering"),
+    }
+
+
 def print_json(top):
-    payload = [
-        {
-            "model": cand["id"],
-            "opencode_model": opencode_model_id(cand["id"]),
-            "name": cand["name"],
-            "score": round(cand["score"], 4),
-            "quality_index": cand["quality"],
-            # Provenance block, verbatim from the quality record resolved
-            # in compute_scores: the winning tier's source and as_of plus
-            # the drift check against OpenRouter's benchmarks. Rows without
-            # a record (pre-endpoint test paths) degrade to None.
-            "quality_source": (cand.get("quality_record") or {}).get("source"),
-            "quality_as_of": (cand.get("quality_record") or {}).get("as_of"),
-            "quality_drift": (cand.get("quality_record") or {}).get("drift"),
-            "quality_or_index": (cand.get("quality_record") or {}).get("or_index"),
-            "quality_or_as_of": (cand.get("quality_record") or {}).get("or_as_of"),
-            # The effort the quality record was measured at. Legacy records
-            # (pre-depth paths) carry no "effort" key, so this degrades to
-            # None exactly like a missing record.
-            "quality_effort": (cand.get("quality_record") or {}).get("effort"),
-            # The model's effective default effort, duplicated at top level:
-            # data.json rows must keep it after the nested reasoning block is
-            # dropped downstream. Same resolver as the DEPTH cell.
-            "default_effort": _display_default_effort(cand),
-            # The six published reasoning fields plus the measured depth
-            # records; the internal is_reasoning flag never leaves the
-            # process (catalog v6 and spec §8.4 publish only these keys).
-            "reasoning": _published_reasoning_block(cand),
-            "input_usd_per_m": round(cand["price_in"], 6),
-            "output_usd_per_m": round(cand["price_out"], 6),
-            "blended_usd_per_m": round(cand["blended"], 6),
-            "discount": round(cand["discount"], 4)
-            if has_discount(cand["discount"])
-            else None,
-            # Display string from the DISC column's formatter, so the site
-            # shows exactly what the CLI prints instead of re-rounding.
-            "discount_pct": fmt_discount(cand["discount"]),
-            # Tier/schedule fields follow the same precedent: the strings the
-            # site shows are these, never re-formatted downstream.
-            "pricing_tier_prompt_tokens": cand["tier_prompt_tokens"],
-            "base_input_usd_per_m": round(cand["base_price_in"], 6),
-            "base_output_usd_per_m": round(cand["base_price_out"], 6),
-            "tier_note": cand["tier_note"],
-            "sched_note": cand["sched_note"],
-            "sched_detail": cand["sched_detail"],
-            "time_schedule": (
-                cand["sched_note"] + " " + cand["sched_detail"]
-                if cand["sched_detail"]
-                else cand["sched_note"]
-            ),
-            "context_tokens": cand["context"],
-            "age_days": round(cand["age_days"], 1)
-            if cand["age_days"] is not None
-            else None,
-            # Additive keys (Task 9's ROW_KEYS extension pins this exact
-            # key set and order). Risk/spread come from the annotations
-            # block; session_cost_usd is run()'s per-candidate slice of the
-            # Task 7 envelope, shown for the display turn range (run()
-            # attaches it before any output path). Candidates that never
-            # went through either stage (historical test paths) degrade to
-            # null, as does a model the dataset covers only in other turn
-            # ranges.
-            "default_precision": cand.get("default_precision"),
-            "risk_flag": (cand.get("annotations") or {}).get("risk_flag"),
-            "price_spread": (cand.get("annotations") or {}).get("price_spread"),
-            "session_cost_usd": (cand.get("session_cost") or {}).get(
-                SESSION_COST_DISPLAY_TURN_RANGE
-            ),
-            # The cheapest-sub-default note, exactly as the CLI prints it
-            # (Task 11 shows it verbatim). Emit-first: Task 9's ROW_KEYS
-            # pins this key last; pre-endpoint candidates degrade to None.
-            "quant_note": fmt_quant_note(cand.get("annotations")),
-            # One extra row key AFTER quant_note -- steering is NOT in
-            # ROW_KEYS. build_site_data's row check is missing-key-only, so
-            # extras pass through (tier_note precedent) and the site
-            # ignores it. The OpenRouter provider routing object (design
-            # section 4.7) the plugin contract reads; pre-endpoint
-            # candidates degrade to None.
-            "steering": cand.get("steering"),
+    print(json.dumps([_json_row(cand) for cand in top], indent=2))
+
+
+def _enrich_filtered_entries(
+    filtered,
+    aa_source,
+    aa_by_id,
+    catalog_quality,
+    *,
+    depth_lookup=None,
+    unlabeled_lookup=None,
+    catalog_depths=None,
+    reasoning_by_id=None,
+    requested_effort="default",
+):
+    """Attach the 7-key quality/reasoning block to filtered entries with AA data.
+
+    Non-mutating: returns new dicts sorted by id. Router aliases (~) and models
+    with no AA/quality/depth/unlabeled/OpenRouter-aa data remain plain stubs.
+    Never modifies candidate-scoped sources.aa counts.
+    """
+    sorted_filtered = sorted(filtered, key=lambda e: e["id"])
+    if depth_lookup is None and catalog_depths is None and unlabeled_lookup is None:
+        return sorted_filtered
+    effective_depth_lookup = (
+        {} if (depth_lookup is None and catalog_depths is None) else depth_lookup
+    )
+    pseudo_cands = []
+    pseudo_by_id = {}
+    for entry in sorted_filtered:
+        model_id = entry.get("id") or ""
+        if not model_id or model_id.startswith("~") or "/" not in model_id:
+            continue
+        raw_reasoning = (reasoning_by_id or {}).get(model_id)
+        reasoning = raw_reasoning if isinstance(raw_reasoning, dict) else None
+        pseudo = {
+            "id": model_id,
+            "name": entry.get("name") or model_id,
+            "reasoning": reasoning,
+            "default_effort": (reasoning or {}).get("default_effort"),
+            "supported_efforts": list((reasoning or {}).get("supported_efforts") or []),
         }
-        for cand in top
-    ]
-    print(json.dumps(payload, indent=2))
+        pseudo_cands.append(pseudo)
+        pseudo_by_id[model_id] = pseudo
+    filtered_quality_by_id, filtered_source_by_id = resolve_quality(
+        pseudo_cands,
+        aa_by_id,
+        {},
+        [],
+        aa_source,
+        catalog_quality,
+        depth_lookup=effective_depth_lookup,
+        unlabeled_lookup=unlabeled_lookup,
+        catalog_depths=catalog_depths,
+        requested_effort=requested_effort,
+        enforce_effort_support=True,
+    )
+    out = []
+    for entry in sorted_filtered:
+        model_id = entry.get("id") or ""
+        pseudo = pseudo_by_id.get(model_id)
+        if pseudo is None:
+            out.append(dict(entry))
+            continue
+        record = filtered_quality_by_id.get(model_id)
+        bench = aa_by_id.get(base_model_id(model_id)) or {}
+        has_or_aa = any(
+            bench.get(key) is not None
+            for key in ("intelligence_index", "coding_index", "agentic_index")
+        )
+        unlabeled_rec = _published_unlabeled_record(pseudo)
+        depths = [
+            {
+                "effort": depth.get("effort"),
+                "index": depth.get("index"),
+                "cost_per_task_usd": depth.get("cost_per_task_usd"),
+                "source": depth.get("source"),
+                "as_of": depth.get("as_of"),
+            }
+            for depth in (pseudo.get("reasoning_depths") or [])
+            if isinstance(depth, dict)
+        ]
+        if record is None and not depths and unlabeled_rec is None and not has_or_aa:
+            out.append(dict(entry))
+            continue
+        reasoning = pseudo.get("reasoning")
+        reasoning = reasoning if isinstance(reasoning, dict) else {}
+        filtered_quality = record["index"] if record else None
+        filtered_effort = record.get("effort") if record else None
+        out.append(
+            {
+                **entry,
+                "aa": {
+                    "intelligence_index": bench.get("intelligence_index"),
+                    "coding_index": bench.get("coding_index"),
+                    "agentic_index": bench.get("agentic_index"),
+                },
+                "quality": filtered_quality,
+                "quality_match": filtered_source_by_id.get(model_id),
+                "quality_as_of": record.get("as_of") if record else None,
+                "quality_drift": record.get("drift") if record else None,
+                "quality_effort": filtered_effort,
+                "reasoning": _build_reasoning_payload(
+                    reasoning,
+                    depths,
+                    unlabeled_rec,
+                    filtered_quality,
+                    filtered_effort,
+                ),
+            }
+        )
+    return out
 
 
 def build_catalog(
@@ -5325,6 +7214,7 @@ def build_catalog(
     reasoning_by_id=None,
     requested_effort="default",
     schedule_entries=None,
+    unlabeled_lookup=None,
 ):
     """Assemble the full-catalog document (see README "Catalog output").
 
@@ -5423,8 +7313,7 @@ def build_catalog(
         if not isinstance(record, dict):
             record = quality_by_id.get(cand["id"])
             record = record if isinstance(record, dict) else None
-        reasoning = cand.get("reasoning")
-        reasoning = reasoning if isinstance(reasoning, dict) else {}
+        reasoning = _candidate_reasoning(cand)
         depths = [
             {
                 "effort": depth.get("effort"),
@@ -5518,6 +7407,8 @@ def build_catalog(
                 else None,
                 "tool_calling": cand["tool_calling"],
                 "zdr": cand["zdr"],
+                "safety_retention": cand.get("safety_retention"),
+                "zdr_status": cand.get("zdr_status"),
                 "discount": round(cand["discount"], 4)
                 if has_discount(cand["discount"])
                 else None,
@@ -5540,15 +7431,13 @@ def build_catalog(
                 # cost_per_task_usd/source/as_of -- `index`, never
                 # `quality_index`).
                 "quality_effort": record.get("effort") if record else None,
-                "reasoning": {
-                    "default_effort": reasoning.get("default_effort"),
-                    "supported_efforts": reasoning.get("supported_efforts") or [],
-                    "default_enabled": reasoning.get("default_enabled"),
-                    "mandatory": reasoning.get("mandatory"),
-                    "supports_max_tokens": reasoning.get("supports_max_tokens"),
-                    "depths": depths,
-                    "aa_unlabeled": _published_unlabeled_record(cand),
-                },
+                "reasoning": _build_reasoning_payload(
+                    reasoning,
+                    depths,
+                    _published_unlabeled_record(cand),
+                    cand["quality"],
+                    record.get("effort") if record else None,
+                ),
                 "scores": {**scores, "overall": overall},
                 # Additive provider-aware blocks (schema v3), verbatim from
                 # the candidate. Candidates that never went through the
@@ -5580,6 +7469,7 @@ def build_catalog(
             balanced_by_id,
             catalog_quality,
             depth_lookup=depth_lookup,
+            unlabeled_lookup=unlabeled_lookup,
             catalog_depths=catalog_depths,
             reasoning_by_id=reasoning_by_id,
             requested_effort=requested_effort,
@@ -5595,9 +7485,13 @@ def build_catalog(
             "recency_half_life": args.recency_half_life,
             "max_age_days": args.max_age_days,
             "zdr_required": not args.no_zdr,
+            "allow_safety_retention": getattr(args, "safety_retention", "none"),
             "require_tools": not args.no_require_tools,
             "exclude_free": args.exclude_free,
             "include_batch": args.include_batch,
+            "byok": getattr(args, "byok", False),
+            "no_moderation": getattr(args, "no_moderation", False),
+            "include_deranked": getattr(args, "include_deranked", False),
             # The requested effort documents the semantic of every model's
             # quality value (default = best measured selectable effort).
             "reasoning_effort": getattr(args, "reasoning_effort", "default"),
@@ -5649,7 +7543,17 @@ def build_catalog(
         # history tabs, the highlights diff, best.txt) projects from or is
         # checked against it. models keeps its own balanced sort.
         "rankings": catalog_rankings(candidates, weights),
-        "filtered": sorted(filtered, key=lambda e: e["id"]),
+        "filtered": _enrich_filtered_entries(
+            filtered,
+            aa_source,
+            aa_by_id,
+            catalog_quality,
+            depth_lookup=depth_lookup,
+            unlabeled_lookup=unlabeled_lookup,
+            catalog_depths=catalog_depths,
+            reasoning_by_id=reasoning_by_id,
+            requested_effort=requested_effort,
+        ),
     }
 
 
@@ -5668,6 +7572,9 @@ SGR_YELLOW = "\x1b[33m"
 # CLI options own an attribute of their own: bold is already the term
 # label/header treatment, so a bold flag reads as another label.
 SGR_CYAN = "\x1b[36m"
+# The group headings ("options:", "filters:") are argparse's to style; the
+# examples heading is ours, and mirrors it rather than inventing an attribute.
+SGR_HEADING = "\x1b[1;34m"
 
 
 class Style:
@@ -5710,19 +7617,30 @@ class PagerInterrupted(Exception):
     """Ctrl-C reached the parent while the pager was running."""
 
 
-def resolve_pager(args) -> list[str] | None:
-    """The pager argv for the human output path, or None to print directly.
+class PagerResult:
+    """Outcome of one pager run; truthy when the pager started.
 
-    None when --no-pager is set or stdout is not a TTY. $PAGER is used
-    verbatim (shlex-split, no injected flags; an empty split counts as
-    unset); the fallback pages only what exceeds one screen, keeps the SGR
-    codes and skips the alt-screen init so the stderr notes survive
-    quitting. POSIX terminals only.
+    ``returncode`` is filled from the child after it is reaped, so callers
+    that need to distinguish "the reader quit" from "the pager failed" can
+    inspect it once the context manager has exited.
     """
-    if args.no_pager:
-        return None
-    if not getattr(sys.stdout, "isatty", lambda: False)():
-        return None
+
+    def __init__(self):
+        self.started = False
+        self.returncode = None
+
+    def __bool__(self):
+        return self.started
+
+
+def pager_argv() -> list[str]:
+    """The pager command: $PAGER verbatim, else the built-in fallback.
+
+    $PAGER is used verbatim (shlex-split, no injected flags; an empty or
+    malformed split counts as unset). The fallback pages only what exceeds
+    one screen, keeps the SGR codes and skips the alt-screen init so the
+    stderr notes survive quitting. POSIX terminals only.
+    """
     raw = os.environ.get("PAGER")
     argv = []
     if raw is not None:
@@ -5738,16 +7656,30 @@ def resolve_pager(args) -> list[str] | None:
     return argv
 
 
+def resolve_pager(args) -> list[str] | None:
+    """The pager argv for the human output path, or None to print directly.
+
+    None when --no-pager is set or stdout is not a TTY.
+    """
+    if args.no_pager:
+        return None
+    if not getattr(sys.stdout, "isatty", lambda: False)():
+        return None
+    return pager_argv()
+
+
 @contextmanager
 def paged_stdout(argv: list[str]):
-    """Run argv as a pager taking over sys.stdout; yield True when paged.
+    """Run argv as a pager taking over sys.stdout; yield a PagerResult.
 
-    False (direct output) when the pager cannot be started -- startup
-    problems never lose output. Restores sys.stdout in a finally, closes
-    the pager's stdin guarded against EPIPE and reaps the child. A
-    KeyboardInterrupt from the block, the close or the reap terminates the
-    pager (plain less ignores SIGINT without -K) and surfaces as
-    PagerInterrupted; the pager's own exit status is never propagated.
+    A truthy result means the pager started; its ``returncode`` is filled
+    after the child is reaped. False (direct output) when the pager cannot
+    be started -- startup problems never lose output. Restores sys.stdout
+    in a finally, closes the pager's stdin guarded against EPIPE and reaps
+    the child. A KeyboardInterrupt from the block, the close or the reap
+    terminates the pager (plain less ignores SIGINT without -K) and
+    surfaces as PagerInterrupted; the pager's own exit status is exposed on
+    the result rather than raised.
     """
     if not argv:
         yield False
@@ -5781,9 +7713,11 @@ def paged_stdout(argv: list[str]):
     except OSError:
         yield False
         return
+    result = PagerResult()
+    result.started = True
     try:
         sys.stdout = proc.stdin
-        yield True
+        yield result
     except KeyboardInterrupt:
         interrupted = True
     finally:
@@ -5806,6 +7740,9 @@ def paged_stdout(argv: list[str]):
                 proc.wait()
             except KeyboardInterrupt:
                 pass
+        # Real Popen objects expose returncode after wait(); lightweight
+        # test doubles may not, and a clean reap is the honest default.
+        result.returncode = getattr(proc, "returncode", 0)
     if interrupted:
         raise PagerInterrupted
 
@@ -5815,17 +7752,248 @@ def paged_stdout(argv: list[str]):
 # ---------------------------------------------------------------------------
 
 
+# Help text is wrapped at a fixed width so it reads the same in any terminal;
+# the usage line keeps argparse's terminal-aware wrapping, because it is the
+# one line that must never clip.
+HELP_WIDTH = 100
+EPILOG_HEADING = "examples:"
+# SGR only: help colour is applied after wrapping, but the pager decision
+# must measure the visible text, not the escape bytes.
+HELP_SGR_RE = re.compile(r"\x1b\[[0-9;]*m")
+# Help prose names things argparse leaves plain: other options (--catalog's
+# "ignores --top"), the values an option accepts (after "default:", or named in
+# the description), and the environment variables that can stand in for a flag.
+# Each gets the attribute its kind already has elsewhere in the output.
+HELP_OPTION_RE = r"--[a-zA-Z][\w-]*"
+HELP_ENV_RE = r"\b[A-Z][A-Z0-9]*_[A-Z0-9_]+\b"
+HELP_DEFAULT_RE = r"(?<=default: )[^,;)\n]+?(?=[,;)\n]|$)"
+
+
+class HelpFormatter(argparse.RawDescriptionHelpFormatter):
+    """Fixed-width help, dynamic usage.
+
+    RawDescriptionHelpFormatter keeps the description and the examples block
+    verbatim, so their line breaks are the author's; the option help is
+    wrapped by argparse at HELP_WIDTH. The usage line is re-wrapped at the
+    terminal's width, which is argparse's default behaviour.
+    """
+
+    def __init__(self, prog, **kwargs):
+        kwargs.setdefault("width", HELP_WIDTH)
+        super().__init__(prog, **kwargs)
+
+    def _format_usage(self, usage, actions, groups, prefix):
+        fixed, self._width = self._width, shutil.get_terminal_size().columns
+        try:
+            return super()._format_usage(usage, actions, groups, prefix)
+        finally:
+            self._width = fixed
+
+    def _format_action(self, action):
+        # _split_lines runs inside this call, and only it knows the action the
+        # help belongs to, so the pattern and the colour verdict ride along.
+        self._help_pattern = help_pattern(action.choices)
+        self._help_color = color_enabled("auto", sys.stdout)
+        try:
+            return super()._format_action(action)
+        finally:
+            self._help_pattern = None
+            self._help_color = False
+
+    def _split_lines(self, text, width):
+        lines = super()._split_lines(text, width)
+        if not getattr(self, "_help_color", False) or not self._help_pattern:
+            return lines
+        return [highlight_help_text(line, self._help_pattern) for line in lines]
+
+
+def format_examples(raw: str, width: int = HELP_WIDTH) -> str:
+    """Re-render the docstring's examples block at a fixed width.
+
+    The source lines are a two-column table (command, description). Their
+    columns are recomputed here so every line fits ``width``: a description
+    that does not fit wraps under its own column rather than past the edge.
+    """
+    rows = []
+    for line in raw.splitlines():
+        if not line.strip():
+            continue
+        match = re.match(r"\s{2}(\S.*?)\s{2,}(\S.*)$", line)
+        rows.append(match.groups() if match else (line.strip(), ""))
+    if not rows:
+        return ""
+    # Descriptions start at least two spaces after the longest command, and
+    # never so far right that a description would have less than 20 columns.
+    column = min(max(len(command) for command, _ in rows) + 4, width - 20)
+    rendered = []
+    for command, description in rows:
+        if not description:
+            rendered.append("  " + command)
+            continue
+        wrapped = textwrap.wrap(description, width=width - column) or [""]
+        rendered.append("  " + command.ljust(column - 2) + wrapped[0])
+        rendered.extend(" " * column + part for part in wrapped[1:])
+    return "\n".join(rendered)
+
+
+def help_pattern(choices):
+    """One pass over a help line: default value, choice, option, environment.
+
+    Ordered so the first alternative that matches wins: a value right after
+    "default: " is matched whole before its words are reconsidered as choices.
+    """
+    alternatives = [f"(?P<default>{HELP_DEFAULT_RE})"]
+    words = [choice for choice in (choices or ()) if isinstance(choice, str)]
+    # The group always exists, even with nothing to match: the callback asks
+    # every match which alternative it came from.
+    choice = "|".join(map(re.escape, words)) if words else r"(?!)"
+    alternatives.append(r"(?P<choice>\b(?:" + choice + r")\b)")
+    alternatives += [f"(?P<option>{HELP_OPTION_RE})", f"(?P<env>{HELP_ENV_RE})"]
+    return re.compile("|".join(alternatives))
+
+
+def highlight_help_text(text: str, pattern) -> str:
+    """Colour one already-wrapped help line.
+
+    Applied after wrapping, never before: an escape counts as a character, so
+    colouring the source would shorten every line.
+    """
+
+    def repl(match):
+        if match.group("default") is not None or match.group("choice") is not None:
+            code = SGR_YELLOW
+        elif match.group("option") is not None:
+            code = SGR_CYAN
+        else:
+            code = SGR_GREEN
+        return f"{code}{match.group(0)}{SGR_RESET}"
+
+    return pattern.sub(repl, text)
+
+
+def highlight_epilog(text: str, enabled: bool) -> str:
+    """Style the examples block like the rest of the help.
+
+    Argparse styles no epilog at all, so the heading takes the group-heading
+    attribute and each example line takes the same prose treatment as an
+    option's description -- no block-wide bold.
+    """
+    at = text.find(EPILOG_HEADING) if enabled else -1
+    if at < 0:
+        return text
+    lines = text[at:].rstrip("\n").split("\n")
+    pattern = help_pattern(None)
+    body = [highlight_help_text(line, pattern) for line in lines[1:]]
+    return f"{text[:at]}{SGR_HEADING}{lines[0]}{SGR_RESET}\n" + "\n".join(body) + "\n"
+
+
+def help_screen_lines(text: str, columns: int) -> int:
+    """Number of terminal rows ``text`` occupies when wrapped at ``columns``.
+
+    SGR escapes are stripped first: they are zero-width and must not make a
+    line look wider than it is. Blank lines count as one row, and a line
+    longer than the terminal wraps into as many rows as needed.
+    """
+    width = max(columns, 1)
+    visible = HELP_SGR_RE.sub("", text)
+    lines = visible.splitlines() or [""]
+    return sum(max(1, (len(line) + width - 1) // width) for line in lines)
+
+
+def page_help(text: str, stream) -> bool:
+    """Page the help when it is longer than the viewport; False to print it.
+
+    Only a terminal is paged: a pipe keeps its plain text, and output that
+    fits the screen is printed directly so a short help never clears the
+    screen for a one-screen pager. The text is built before the pager starts,
+    so its colours are decided against the terminal, not against the pipe
+    the pager reads; `less` renders them through its raw-control-chars flags.
+    A pager that starts but exits nonzero without delivering the text is not
+    treated as success: the caller prints directly instead.
+    """
+    if not getattr(stream, "isatty", lambda: False)():
+        return False
+    size = shutil.get_terminal_size()
+    if help_screen_lines(text, size.columns) <= size.lines:
+        return False
+    with paged_stdout(pager_argv()) as paged:
+        if not paged:
+            return False
+        try:
+            sys.stdout.write(text)
+            sys.stdout.flush()
+        except BrokenPipeError:
+            # The reader quit early -- that is what a pager is for. Whether
+            # that was a clean quit or a failed pager is decided by the
+            # returncode below.
+            pass
+    if getattr(paged, "returncode", 0) not in (0, None):
+        return False
+    return True
+
+
+class _NoPagerAction(argparse.Action):
+    """store_true, and remember the request for the help pager.
+
+    --help fires while the command line is still being parsed, before the
+    namespace reaches its caller, so the parser has to carry the flag for
+    page_help to see it. That makes the order matter, as it does for any
+    option that ends the parse: --no-pager has to come first.
+    """
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, True)
+        parser.no_pager = True
+
+
+class HelpParser(argparse.ArgumentParser):
+    """ArgumentParser that styles its epilog and pages a long help.
+
+    Python 3.14 colours help by itself (option names, metavars, group
+    headings); earlier versions do not. Neither styles the epilog, so that is
+    the one thing added here, together with the accepted values named in an
+    option's own description.
+    """
+
+    def format_help(self):
+        return highlight_epilog(
+            super().format_help(), color_enabled("auto", sys.stdout)
+        )
+
+    # Set by --no-pager; see _NoPagerAction.
+    no_pager = False
+
+    def print_help(self, file=None):
+        text = self.format_help()
+        stream = file or sys.stdout
+        if not self.no_pager and page_help(text, stream):
+            return
+        self._print_message(text, stream)
+
+
+_FLEX_HELP = (
+    "quote and steer the Flex service tier when available (typically "
+    "lower price, lower processing priority; can exceed another "
+    "provider's standard endpoint; default: standard tier only)"
+)
+
+
 def parse_args(argv=None):
-    parser = argparse.ArgumentParser(
-        prog="model-compare",
-        description="Pick the best value-for-money LLM on OpenRouter for coding-agent work.",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=(__doc__ or "").split("Examples:", 1)[-1],
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    parser = HelpParser(
+        prog="model_compare.py",
+        description="Pick the best value-for-money LLM on OpenRouter.",
+        formatter_class=HelpFormatter,
+        epilog=EPILOG_HEADING
+        + "\n"
+        + format_examples((__doc__ or "").split("Examples:", 1)[-1]),
     )
     parser.add_argument(
         "--version",
         action="version",
-        version=f"%(prog)s {VERSION}",
+        # The product name, not the script's: the release pin in the test
+        # suite keys on this literal, and it is what the changelog calls it.
+        version=f"model-compare {VERSION}",
     )
     output = parser.add_argument_group("output")
     ranking = parser.add_argument_group("ranking")
@@ -5863,13 +8031,14 @@ def parse_args(argv=None):
         "--detail",
         choices=("simple", "expert"),
         default="expert",
-        help="table density (default: expert; simple hides PREC, TIER, CTX and "
-        "SCORE, mimicking the web page's simple view)",
+        help="table density (default: expert; simple hides DEPTH, PREC, TIER, "
+        "CTX and SCORE, mimicking the web page's simple view)",
     )
     output.add_argument(
         "--off-peak",
         action="store_true",
-        help="also list scheduled off-peak deals, ranked by discount size",
+        help="also list up to 10 scheduled off-peak deals, ranked by discount "
+        "size; deals use the models-API schedule, not the endpoint quote",
     )
     output.add_argument(
         "--bare",
@@ -5894,8 +8063,10 @@ def parse_args(argv=None):
     )
     output.add_argument(
         "--no-pager",
-        action="store_true",
-        help="do not page the table output even on a terminal",
+        action=_NoPagerAction,
+        nargs=0,
+        default=False,
+        help="do not page the output even on a terminal",
     )
     ranking.add_argument(
         "--input-share",
@@ -5903,6 +8074,7 @@ def parse_args(argv=None):
         default=0.75,
         help="input-token share used for the blended price, 0-1 (default: 0.75)",
     )
+    ranking.add_argument("--flex", action="store_true", help=_FLEX_HELP)
     ranking.add_argument(
         "--recency-half-life",
         type=float,
@@ -5928,7 +8100,9 @@ def parse_args(argv=None):
         help=(
             "reasoning effort used for quality and filtering: a specific "
             "effort drops models that cannot run it (default scores each model "
-            "at its best measured selectable depth)"
+            "at its best measured selectable depth, or an unlabeled AA "
+            "measurement as the last tier; an explicit effort never uses the "
+            "unlabeled row)"
         ),
     )
     sources.add_argument(
@@ -5962,9 +8136,46 @@ def parse_args(argv=None):
         help="only list models with an active discount",
     )
     filters.add_argument(
+        "--require-quality",
+        action="store_true",
+        help="only rank models with an AA quality record (an unlabeled "
+        "measurement counts in a default run; drops QUAL=- models)",
+    )
+    filters.add_argument(
         "--no-zdr",
         action="store_true",
         help="consider all models, not just zero-data-retention (ZDR) ones",
+    )
+    filters.add_argument(
+        "--zdr-facts",
+        action="store_true",
+        help=argparse.SUPPRESS,
+    )
+    filters.add_argument(
+        "--safety-retention",
+        choices=SAFETY_RETENTION_MODES,
+        default="none",
+        help="whether endpoints that only offer Safety Retention count as "
+        "zero-data-retention: none never (default), google only for Google's "
+        "models, all always",
+    )
+    filters.add_argument(
+        "--byok",
+        action="store_true",
+        help="include endpoints that require your own provider key (BYOK-only); "
+        "they are excluded by default because a plain OpenRouter key cannot call them",
+    )
+    filters.add_argument(
+        "--no-moderation",
+        action="store_true",
+        help="exclude endpoints whose provider requires moderation (for privacy "
+        "policies that forbid it)",
+    )
+    filters.add_argument(
+        "--include-deranked",
+        action="store_true",
+        help="include endpoints OpenRouter deprioritises in default routing; "
+        "they are excluded by default so the quote matches the default route",
     )
     sources.add_argument(
         "--no-cache",
@@ -5977,40 +8188,94 @@ def parse_args(argv=None):
         default=6 * 3600,
         help="cache lifetime in seconds (default: 21600 = 6h)",
     )
-    args = parser.parse_args(argv)
-    if not 0.0 <= args.input_share <= 1.0:
+    # --help exits while argparse is parsing, so --no-pager must be seen
+    # before the parse starts; its position on the command line must not
+    # decide whether help is paged.
+    parser.no_pager = "--no-pager" in raw_argv
+    args = parser.parse_args(raw_argv)
+    if not 0.0 <= args.input_share <= 1.0 or not math.isfinite(args.input_share):
         parser.error("--input-share must be between 0 and 1")
     if args.top < 1:
         parser.error("--top must be at least 1")
-    if args.recency_half_life <= 0 or args.quality_ref <= 0:
+    if (
+        args.recency_half_life <= 0
+        or not math.isfinite(args.recency_half_life)
+        or args.quality_ref <= 0
+        or not math.isfinite(args.quality_ref)
+    ):
         parser.error("--recency-half-life and --quality-ref must be positive")
+    if args.max_age_days < 0 or not math.isfinite(args.max_age_days):
+        parser.error("--max-age-days must be zero or positive")
+    if args.best and args.json:
+        parser.error("--best cannot be combined with --json")
     if args.catalog and (args.best or args.json):
         parser.error("--catalog cannot be combined with --best or --json")
     return args
 
 
+def _silence_stdout_after_broken_pipe() -> None:
+    """Point stdout at devnull so interpreter shutdown cannot flush again.
+
+    The consumer closed the pipe; anything still buffered would raise
+    BrokenPipeError a second time during shutdown. Callers treat the broken
+    pipe as success, so the replacement must never fail the process.
+    """
+    try:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull, sys.stdout.fileno())
+    except (OSError, ValueError, AttributeError):
+        pass
+
+
 def main(argv=None) -> int:
-    args = parse_args(argv)
+    try:
+        args = parse_args(argv)
+    except PagerInterrupted:
+        return 130
     try:
         models, or_cached = fetch_openrouter_models(args)
+    except KeyboardInterrupt:
+        return 130
     except Exception as exc:
         warn(f"could not fetch the OpenRouter catalog: {exc}")
         return 1
     try:
-        return run(args, models, or_cached)
+        result = run(args, models, or_cached)
+        # A small table can fit in the pipe buffer and only fail when the
+        # interpreter flushes at exit; flush here so the failure is caught
+        # while the process can still return a clean status.
+        try:
+            sys.stdout.flush()
+        except BrokenPipeError:
+            _silence_stdout_after_broken_pipe()
+        return result
+    except BrokenPipeError:
+        # A consumer such as `head` closed the pipe: normal pipeline
+        # behaviour, not a failure.
+        _silence_stdout_after_broken_pipe()
+        return 0
+    except KeyboardInterrupt:
+        return 130
     except Exception as exc:
         warn(f"could not rank models: {exc}")
         return 1
 
 
 def run(args, models, or_cached) -> int:
+    frontend = fetch_openrouter_frontend(args)
     (
         discounts,
         zdr_ids,
+        zdr_strict_ids,
+        zdr_sr_ids,
         aa_by_id,
         frontend_cache_hits,
         frontend_models,
-    ) = fetch_openrouter_frontend(args)
+    ) = frontend
+    # The endpoint-level ZDR policy rides on the tuple subclass. A plain
+    # 7-tuple (an older test stub) has no attribute, so the gate stays off.
+    zdr_policy = getattr(frontend, "zdr_endpoints", None)
+    endpoint_policy = getattr(frontend, "endpoint_policy", None)
     if not args.no_zdr and not zdr_ids:
         warn(
             "ZDR data unavailable; refusing to rank possibly non-ZDR models "
@@ -6062,25 +8327,44 @@ def run(args, models, or_cached) -> int:
         discounts,
         zdr_ids,
         filtered,
+        zdr_strict_ids=zdr_strict_ids,
+        zdr_sr_ids=zdr_sr_ids,
         reasoning_by_id=reasoning_by_id,
     )
     # The provider-aware stage: every surviving candidate is repriced at its
     # baseline endpoint (or dropped fail-closed) before any scoring runs.
-    candidates, extra_dropped = apply_endpoint_pricing(candidates, args, filtered)
+    candidates, extra_dropped = apply_endpoint_pricing(
+        candidates,
+        args,
+        filtered,
+        zdr_policy=zdr_policy,
+        endpoint_policy=endpoint_policy,
+    )
     dropped.update(extra_dropped)
     if not candidates:
         # When the endpoint stage wiped the pool, naming the filter knobs is
         # misleading (they passed; the drops came after) -- warn with the
-        # endpoint-stage drop counts instead (both reasons, zero-filled).
-        counts = {r: extra_dropped.get(r, 0) for r in ENDPOINT_DROP_REASONS}
-        if any(counts.values()):
-            bits = ", ".join(f"{k}={v}" for k, v in counts.items())
+        # non-zero endpoint-stage drop counts instead.
+        counts = {r: v for r, v in extra_dropped.items() if v}
+        if counts:
+            bits = ", ".join(
+                f"{k}={v}"
+                for k, v in sorted(counts.items(), key=lambda item: (-item[1], item[0]))
+            )
             warn(f"no models after the endpoint stage: {bits}")
         else:
+            bits = ", ".join(
+                f"{value} {reason}"
+                for reason, value in sorted(
+                    dropped.items(), key=lambda item: (-item[1], item[0])
+                )
+                if value
+            )
+            detail = f"; dropped: {bits}" if bits else ""
             warn(
                 f"no models satisfy the filters (min-context={args.min_context}, "
-                f"tools={'off' if args.no_require_tools else 'required'}); "
-                "relax them and retry"
+                f"tools={'off' if args.no_require_tools else 'required'}){detail}; "
+                "relax them or check the ZDR/safety-retention data and retry"
             )
         return 2
 
@@ -6096,6 +8380,28 @@ def run(args, models, or_cached) -> int:
         catalog_depths=catalog_depths,
         requested_effort=args.reasoning_effort,
     )
+    if args.require_quality:
+        kept = []
+        for cand in candidates:
+            if cand["id"] in quality_by_id:
+                kept.append(cand)
+                continue
+            dropped["no quality"] = dropped.get("no quality", 0) + 1
+            filtered.append(
+                {
+                    "id": cand["id"],
+                    "name": cand["name"] or cand["id"],
+                    "reasons": ["no quality"],
+                }
+            )
+        candidates = kept
+        if not candidates:
+            warn(
+                "no models satisfy --require-quality: every survivor lacks a "
+                "measured quality score; drop the flag or check the quality "
+                "source"
+            )
+            return 2
     weights = compute_scores(candidates, args, quality_by_id)
 
     # Per-task session-cost medians (Task 7): one fetch per invocation, but
@@ -6144,6 +8450,7 @@ def run(args, models, or_cached) -> int:
                 reasoning_by_id=reasoning_by_id,
                 requested_effort=args.reasoning_effort,
                 schedule_entries=schedule_entries,
+                unlabeled_lookup=unlabeled_lookup,
             )
         )
         return 0
@@ -6175,6 +8482,8 @@ def run(args, models, or_cached) -> int:
                 source_note.append("ZDR cached")
             if "aa" in frontend_cache_hits:
                 source_note.append("AA benchmarks cached")
+            if "endpoint_policy" in frontend_cache_hits:
+                source_note.append("endpoint policy cached")
             if aa_cached and aa_source:
                 source_note.append("quality cached")
             if source_note:
@@ -6240,18 +8549,30 @@ def run(args, models, or_cached) -> int:
                         aa_by_id,
                         balanced,
                         catalog_quality,
+                        depth_lookup=depth_lookup,
+                        unlabeled_lookup=unlabeled_lookup,
+                        catalog_depths=catalog_depths,
+                        reasoning_by_id=reasoning_by_id,
+                        requested_effort=args.reasoning_effort,
+                        schedule_entries=schedule_entries,
                     )
                     # build_schedules resolves quality for any listed model;
                     # the web page's deals table shows that resolved value
                     # even for models outside the ranked pool, so keep it
                     # here too. Only SCORE is blanked for non-candidates
                     # (balanced is None for them).
-                    print_deals(off_peak_deals(schedules), style=style, bare=args.bare)
+                    print_deals(
+                        off_peak_deals(
+                            deals_beat_quoted_baseline(schedules, candidates)
+                        ),
+                        style=style,
+                        bare=args.bare,
+                    )
         except BrokenPipeError:
-            # Pager quit early: stop writing quietly (spec §Failure modes) --
-            # deliberate on the direct path too: EPIPE from a closed consumer
-            # leaves the exit status unchanged (CPython's shutdown flush).
-            pass
+            # A pager or a consumer such as `head` closed the pipe: stop
+            # writing quietly and point stdout at devnull so the interpreter's
+            # shutdown flush cannot raise a second BrokenPipeError (exit 120).
+            _silence_stdout_after_broken_pipe()
         except PagerInterrupted:
             return 130
     return 0

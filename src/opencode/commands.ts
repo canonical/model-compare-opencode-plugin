@@ -9,7 +9,15 @@
 
 import { effectiveWeights, overallScore } from "../core/rank"
 import { formatDepthAlternative, isSelectableDepth } from "../core/reasoning"
-import type { CapturePayload, Catalog, ModelEntry, Priority, Sourced, Weights } from "../core/types"
+import type {
+  CapturePayload,
+  Catalog,
+  EffortBasis,
+  ModelEntry,
+  Priority,
+  Sourced,
+  Weights,
+} from "../core/types"
 import type { AliasTarget } from "./aliases"
 
 const PRIORITIES: Priority[] = ["balanced", "price", "quality"]
@@ -151,8 +159,16 @@ function overrideInEffect(
 // served by a user-pointed catalogURL. Both are catalog-derived, so they are
 // flattened before joining the report text / dialog (F-20). An absent
 // effort/alternative adds nothing.
+function rawEffortFor(model: ModelEntry | undefined): string | null {
+  if (model === undefined) return null
+  if (model.reasoning !== undefined && Object.hasOwn(model.reasoning, "preferred_effort")) {
+    return model.reasoning.preferred_effort ?? null
+  }
+  return model.qualityEffort ?? null
+}
+
 function effortLabel(model: ModelEntry | undefined): string {
-  const effort = model?.qualityEffort
+  const effort = rawEffortFor(model)
   return effort == null ? "" : sanitizeCatalogText(effort)
 }
 
@@ -162,25 +178,28 @@ function alternativeLabel(model: ModelEntry | undefined): string {
 }
 
 // The effort the structured report's entry may advertise as a pickable
-// variant: the scored effort ONLY when the model's own reasoning block lets
-// a pick bind it. The vendor's tier-4 "none" (a non-reasoning model scored
-// from the OR trio) and any scored effort the block does not expose are
-// display-only — a pick could not select them — so the entry advertises the
-// bare model instead. The /model-compare TEXT report keeps its provenance
-// suffix regardless (effortLabel is untouched); the TUI re-checks the string
-// at its own trust boundary (gatewayEffort). The gate reads the raw effort
-// and emits the sanitized label, so the emitted value is always an exact
-// gateway effort.
+// variant: the canonical preferred effort (falling back to qualityEffort on
+// pre-update catalogs) ONLY when the model's own reasoning block lets a pick
+// bind it. The vendor's tier-4 "none" (a non-reasoning model scored from the
+// OR trio) and any effort the block does not expose are display-only — a pick
+// could not select them — so the entry advertises the bare model instead.
 function advertisedEffort(model: ModelEntry | undefined): string {
   if (model === undefined) return ""
-  const effort = model.qualityEffort
-  if (effort === null || effort === undefined || !isSelectableDepth(model, effort)) return ""
-  return effortLabel(model)
+  const effort = rawEffortFor(model)
+  if (effort === null || !isSelectableDepth(model, effort)) return ""
+  return sanitizeCatalogText(effort)
+}
+
+function effortBasisOf(model: ModelEntry | undefined): EffortBasis | undefined {
+  if (advertisedEffort(model) === "") return undefined
+  const basis = model?.reasoning?.effort_basis
+  return basis === "measured" || basis === "unlabeled" ? basis : undefined
 }
 
 function reasoningSuffix(model: ModelEntry | undefined): string {
   const label = effortLabel(model)
-  return label === "" ? "" : ` · ${label}`
+  if (label === "") return ""
+  return model?.reasoning?.effort_basis === "unlabeled" ? ` · ${label} (assumed)` : ` · ${label}`
 }
 
 function alternativeSuffix(model: ModelEntry | undefined): string {
@@ -277,9 +296,11 @@ export type ReportEntry = {
   value: string
   score: string
   quality: string
-  // The effort behind `quality` ("" when unknown) and the best selectable
-  // measured alternative as "<effort> <index>" ("" when there is none).
+  // The effort behind `quality` ("" when unknown), its optional basis
+  // ("measured" or "unlabeled"), and the best selectable measured alternative
+  // as "<effort> <index>" ("" when there is none).
   effort: string
+  effortBasis?: EffortBasis | null
   alternative: string
   price: string
   current: boolean
@@ -325,6 +346,7 @@ export function reportEntries(
       const scoreValue =
         model === undefined ? null : weights ? overallScore(model, weights) : model.scores.overall[p]
       const current = pick?.id === id
+      const effortBasis = effortBasisOf(model)
       entries.push({
         priority: p,
         rank: index + 1,
@@ -336,6 +358,7 @@ export function reportEntries(
         score: scoreValue === null ? "-" : scoreValue.toFixed(3),
         quality: fmtQuality(model),
         effort: advertisedEffort(model),
+        ...(effortBasis !== undefined ? { effortBasis } : {}),
         alternative: alternativeLabel(model),
         price: fmtPrice(model),
         current,
@@ -353,6 +376,7 @@ export function reportEntries(
     if (pick !== undefined && pick.id !== null && !top.includes(pick.id)) {
       const model = byId.get(pick.id)
       const rank = ranks[p].indexOf(pick.id)
+      const effortBasis = effortBasisOf(model)
       entries.push({
         priority: p,
         rank: rank === -1 ? null : rank + 1,
@@ -361,6 +385,7 @@ export function reportEntries(
         score: "-",
         quality: fmtQuality(model),
         effort: advertisedEffort(model),
+        ...(effortBasis !== undefined ? { effortBasis } : {}),
         alternative: alternativeLabel(model),
         price: fmtPrice(model),
         current: true,

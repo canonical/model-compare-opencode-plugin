@@ -51,25 +51,47 @@ function steer(raw: unknown): ModelEntry["steering"] {
   return steering
 }
 
-// The v6 per-endpoint list, projected to the three fields the served-endpoint
-// toast reads. The raw entries carry pricing/status/context too; the toast
-// never reads them, and the projection must not let a hostile catalogURL's
-// extra fields survive into the stored document. Entries without a provider
-// display name or a quantization are dropped (they cannot be matched). An
+// The v6 per-endpoint list, projected to the fields the served-endpoint toast
+// and reasoning-capability reorder read. The raw entries carry pricing/status/
+// context too; the plugin never reads them, and the projection must not let a
+// hostile catalogURL's extra fields survive into the stored document. Entries
+// without a provider display name or with non-null invalid quantization are
+// dropped (null quantization is kept for first-party endpoints). An
 // absent/invalid list reads as absent, like every other advisory block.
 function projectEndpoints(
   raw: unknown,
-): Array<{ providerName: string; tag: string; quantization: string }> | undefined {
+):
+  | Array<{
+      providerName: string
+      tag: string
+      quantization: string | null
+      supportsReasoningEffort: boolean | null
+    }>
+  | undefined {
   if (!Array.isArray(raw)) return undefined
-  const endpoints: Array<{ providerName: string; tag: string; quantization: string }> = []
+  const endpoints: Array<{
+    providerName: string
+    tag: string
+    quantization: string | null
+    supportsReasoningEffort: boolean | null
+  }> = []
   for (const record of raw) {
     if (!isObject(record)) continue
     if (typeof record.provider_name !== "string" || record.provider_name === "") continue
-    if (typeof record.quantization !== "string" || record.quantization === "") continue
+    const validQuant =
+      record.quantization === null ||
+      (typeof record.quantization === "string" && record.quantization !== "")
+    if (!validQuant) continue
+    const params = record.supported_parameters
+    const supportsReasoningEffort =
+      Array.isArray(params) && params.every((param) => typeof param === "string" && param !== "")
+        ? params.includes("reasoning_effort")
+        : null
     endpoints.push({
       providerName: record.provider_name,
       tag: typeof record.tag === "string" ? record.tag : "",
-      quantization: record.quantization,
+      quantization: record.quantization as string | null,
+      supportsReasoningEffort,
     })
   }
   return endpoints.length === 0 ? undefined : endpoints
@@ -94,6 +116,10 @@ function boolOrNull(value: unknown): boolean | null {
 // value (empty list / null) rather than rejecting the whole catalog — the
 // block is advisory metadata, not ranking input. Depth records without a
 // non-empty string effort are dropped; every other depth field is nullable.
+function nonEmptyStringOrNull(value: unknown): string | null {
+  return typeof value === "string" && value !== "" ? value : null
+}
+
 function projectReasoning(raw: unknown): Reasoning | undefined {
   if (!isObject(raw)) return undefined
   const supported =
@@ -114,7 +140,7 @@ function projectReasoning(raw: unknown): Reasoning | undefined {
       })
     }
   }
-  return {
+  const projected: Reasoning = {
     default_effort: stringOrNull(raw.default_effort),
     supported_efforts: supported,
     default_enabled: boolOrNull(raw.default_enabled),
@@ -122,6 +148,17 @@ function projectReasoning(raw: unknown): Reasoning | undefined {
     supports_max_tokens: boolOrNull(raw.supports_max_tokens),
     depths,
   }
+  if (Object.hasOwn(raw, "preferred_effort")) {
+    projected.preferred_effort = nonEmptyStringOrNull(raw.preferred_effort)
+  }
+  if (Object.hasOwn(raw, "effort_basis")) {
+    projected.effort_basis =
+      raw.effort_basis === "measured" || raw.effort_basis === "unlabeled" ? raw.effort_basis : null
+  }
+  if (Object.hasOwn(raw, "highest_supported")) {
+    projected.highest_supported = nonEmptyStringOrNull(raw.highest_supported)
+  }
+  return projected
 }
 
 export function validateCatalog(
@@ -346,18 +383,24 @@ export function validateStoredCatalog(
         }
         if (entry.reasoning !== undefined) raw.reasoning = entry.reasoning
         if (entry.steering !== undefined) raw.steering = { model: entry.id, provider: entry.steering }
-        // The endpoint projection is a three-field shape; rebuild the raw
-        // snake_case entries the validator expects. A record from an older
-        // projection lacks these keys and reads as absent, exactly like a raw
-        // document without them.
+        // Rebuild raw snake_case endpoint entries (including null quantization
+        // and tri-state reasoning_effort capability) the validator expects. A
+        // record from an older projection lacks these keys and reads as absent,
+        // exactly like a raw document without them.
         if (Array.isArray(entry.endpoints)) {
           raw.endpoints = entry.endpoints.map((endpoint) => {
             if (!isObject(endpoint)) return endpoint
-            return {
+            const rebuilt: Record<string, unknown> = {
               provider_name: endpoint.providerName,
               tag: endpoint.tag,
               quantization: endpoint.quantization,
             }
+            if (endpoint.supportsReasoningEffort === true) {
+              rebuilt.supported_parameters = ["reasoning_effort"]
+            } else if (endpoint.supportsReasoningEffort === false) {
+              rebuilt.supported_parameters = []
+            }
+            return rebuilt
           })
         }
         if (entry.defaultPrecision !== undefined) raw.default_precision = entry.defaultPrecision

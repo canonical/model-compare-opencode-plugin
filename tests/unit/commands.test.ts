@@ -695,4 +695,70 @@ describe("formatReport", () => {
       )
     })
   })
+
+  describe("canonical preferred_effort and effort_basis", () => {
+    test("unlabeled promoted row shows (assumed) in text report and binds raw effort with effortBasis in reportEntries", () => {
+      const unlabeled = entry("m/unlabeled", { balanced: 0.9, price: 0.5, quality: 0.5 }, {
+        quality: 27.8,
+        qualityEffort: null,
+        reasoning: {
+          default_effort: "high",
+          supported_efforts: ["max", "high"],
+          default_enabled: true,
+          mandatory: false,
+          supports_max_tokens: null,
+          preferred_effort: "max",
+          effort_basis: "unlabeled",
+          highest_supported: "max",
+          depths: [],
+        },
+      })
+      const nonReasoning = entry("m/plain", { balanced: 0.8, price: 0.4, quality: 0.4 }, {
+        quality: 50,
+        qualityEffort: "none",
+        reasoning: {
+          default_effort: "none",
+          supported_efforts: [],
+          default_enabled: null,
+          mandatory: null,
+          supports_max_tokens: null,
+          preferred_effort: null,
+          effort_basis: null,
+          highest_supported: null,
+          depths: [],
+        },
+      })
+      const measured = entry("m/measured", { balanced: 0.7, price: 0.3, quality: 0.3 }, {
+        quality: 60,
+        qualityEffort: "high",
+        reasoning: {
+          default_effort: "high",
+          supported_efforts: ["max", "high"],
+          default_enabled: true,
+          mandatory: false,
+          supports_max_tokens: null,
+          preferred_effort: "high",
+          effort_basis: "measured",
+          highest_supported: "max",
+          depths: [],
+        },
+      })
+      const doc: Catalog = { ...DOC, models: [unlabeled, nonReasoning, measured] }
+      const ranks: Record<Priority, string[]> = {
+        balanced: ["m/unlabeled", "m/plain", "m/measured"],
+        price: [],
+        quality: [],
+      }
+      const sourced = { doc, acquiredAt: Date.now() - HOUR }
+      const textLines = formatReport(sourced, ranks).split("\n")
+      expect(textLines).toContain("1. m/unlabeled (0.900) · max (assumed)")
+      expect(textLines).toContain("2. m/plain (0.800)")
+      expect(textLines).toContain("3. m/measured (0.700) · high")
+
+      const entries = reportEntries(sourced, ranks)
+      expect(entries[0]).toMatchObject({ effort: "max", effortBasis: "unlabeled" })
+      expect(entries[1]?.effort).toBe("")
+      expect(entries[2]).toMatchObject({ effort: "high", effortBasis: "measured" })
+    })
+  })
 })

@@ -12,6 +12,7 @@ import {
   injectReasoning,
   injectSteering,
   reasoningEffortFor,
+  reorderSteeringForReasoning,
   steeringFor,
 } from "../../src/core/steering"
 import type { AliasTarget, ModelRef, Steering } from "../../src/core/steering"
@@ -31,17 +32,20 @@ const BLOCK: Steering = {
 function entry(opts?: {
   id?: string
   steering?: ModelEntry["steering"]
+  quality?: number | null
   qualityEffort?: string | null
   reasoning?: Reasoning
+  endpoints?: ModelEntry["endpoints"]
 }): ModelEntry {
   return {
     id: opts?.id ?? PICK_ID,
     name: "Synthetic Model",
     pricing: { blended_per_1m: 1 },
     context: 128000,
-    quality: null,
+    quality: opts?.quality ?? null,
     qualityEffort: opts?.qualityEffort ?? null,
     reasoning: opts?.reasoning,
+    endpoints: opts?.endpoints,
     scores: {
       quality: 0.5,
       price: 0.5,
@@ -388,6 +392,103 @@ describe("reasoningEffortFor", () => {
         catalogOf(entry({ id: "other/model", qualityEffort: "high" })),
       ),
     ).toBeNull()
+  })
+
+  test("reads canonical preferred_effort when present and respects explicit variant", () => {
+    const reasoning: Reasoning = {
+      default_effort: "high",
+      supported_efforts: ["max", "high"],
+      default_enabled: true,
+      mandatory: false,
+      supports_max_tokens: null,
+      preferred_effort: "max",
+      effort_basis: "unlabeled",
+      highest_supported: "max",
+      depths: [],
+    }
+    const catalog = catalogOf(entry({ quality: 27.8, qualityEffort: null, reasoning }))
+    expect(reasoningEffortFor(ALIAS_REF, undefined, PICK_ID, picksFor(PICK_ID), catalog)).toBe("max")
+    expect(reasoningEffortFor(ALIAS_REF, "low", PICK_ID, picksFor(PICK_ID), catalog)).toBeNull()
+  })
+
+  test("present explicit-null preferred_effort does not fall back to qualityEffort", () => {
+    const reasoning: Reasoning = {
+      default_effort: "none",
+      supported_efforts: [],
+      default_enabled: null,
+      mandatory: null,
+      supports_max_tokens: null,
+      preferred_effort: null,
+      effort_basis: null,
+      highest_supported: null,
+      depths: [],
+    }
+    const catalog = catalogOf(entry({ quality: 55.0, qualityEffort: "none", reasoning }))
+    expect(reasoningEffortFor(ALIAS_REF, undefined, PICK_ID, picksFor(PICK_ID), catalog)).toBeNull()
+  })
+
+  test("absent preferred_effort (pre-update catalog) falls back to qualityEffort", () => {
+    const reasoning: Reasoning = {
+      default_effort: "high",
+      supported_efforts: ["max", "high"],
+      default_enabled: true,
+      mandatory: false,
+      supports_max_tokens: null,
+      depths: [],
+    }
+    const catalog = catalogOf(entry({ quality: 46.8, qualityEffort: "high", reasoning }))
+    expect(reasoningEffortFor(ALIAS_REF, undefined, PICK_ID, picksFor(PICK_ID), catalog)).toBe("high")
+  })
+})
+
+describe("reorderSteeringForReasoning", () => {
+  test("stably orders capable -> unknown -> incapable without mutating input", () => {
+    const original: Steering = {
+      order: ["incapable/a", "unknown/b", "capable/c", "incapable/d", "capable/e"],
+      ignore: ["dropped/f"],
+      quantizations: ["fp8"],
+      allow_fallbacks: true,
+    }
+    const modelEntry = entry({
+      steering: original,
+      endpoints: [
+        { providerName: "A", tag: "incapable/a", quantization: "fp8", supportsReasoningEffort: false },
+        { providerName: "B", tag: "unknown/b", quantization: "fp8", supportsReasoningEffort: null },
+        { providerName: "C", tag: "capable/c", quantization: "fp8", supportsReasoningEffort: true },
+        { providerName: "D", tag: "incapable/d", quantization: "fp8", supportsReasoningEffort: false },
+        { providerName: "E", tag: "capable/e", quantization: "fp8", supportsReasoningEffort: true },
+      ],
+    })
+    const { steering: reordered, mayBeIgnored } = reorderSteeringForReasoning(original, modelEntry)
+    expect(reordered.order).toEqual(["capable/c", "capable/e", "unknown/b", "incapable/a", "incapable/d"])
+    expect(reordered.ignore).toEqual(["dropped/f"])
+    expect(reordered.quantizations).toEqual(["fp8"])
+    expect(mayBeIgnored).toBe(false)
+    // Original steering order was never mutated in place.
+    expect(original.order).toEqual(["incapable/a", "unknown/b", "capable/c", "incapable/d", "capable/e"])
+  })
+
+  test("flags mayBeIgnored only when every ordered endpoint is confirmed incapable", () => {
+    const base: Steering = { order: ["a/fp8", "b/fp8"], ignore: ["c/fp4"], allow_fallbacks: true }
+    const allIncapable = entry({
+      endpoints: [
+        { providerName: "A", tag: "a/fp8", quantization: "fp8", supportsReasoningEffort: false },
+        { providerName: "B", tag: "b/fp8", quantization: "fp8", supportsReasoningEffort: false },
+      ],
+    })
+    expect(reorderSteeringForReasoning(base, allIncapable)).toEqual({
+      steering: base,
+      mayBeIgnored: true,
+    })
+
+    const hasUnknown = entry({
+      endpoints: [
+        { providerName: "A", tag: "a/fp8", quantization: "fp8", supportsReasoningEffort: false },
+        { providerName: "B", tag: "b/fp8", quantization: "fp8", supportsReasoningEffort: null },
+      ],
+    })
+    expect(reorderSteeringForReasoning(base, hasUnknown).mayBeIgnored).toBe(false)
+    expect(reorderSteeringForReasoning(base, entry()).mayBeIgnored).toBe(false)
   })
 })
 

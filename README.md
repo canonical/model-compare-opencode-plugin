@@ -121,7 +121,7 @@ While **steering** applies only to the three aliases, **last-reply capture** (`a
 
 ## Reasoning efforts and variants
 
-Artificial Analysis benchmarks reasoning models across several thinking depths (`minimal`, `low`, `medium`, `high`, `xhigh`, `max`). `model-compare` scores each model at the best measured depth OpenRouter supports and records it as `quality_effort`. On an alias request, the plugin adds `reasoning: { effort }` when that value names a discrete OpenRouter effort, so the call runs at the depth behind its score. For an unscored model, an uncataloged fallback, or a session with no catalog data yet, no effort is injected and the model's own default applies.
+Artificial Analysis benchmarks reasoning models across several thinking depths (`minimal`, `low`, `medium`, `high`, `xhigh`, `max`). `model-compare` scores each model at the best measured depth OpenRouter supports (`preferred_effort`, `effort_basis: "measured"`), or—when AA only reports an unlabeled score for a model with discrete efforts—recommends the model's highest selectable effort (`preferred_effort`, `effort_basis: "unlabeled"`). On an alias request, the plugin adds `reasoning: { effort }` when `preferred_effort` names a discrete OpenRouter effort, and reorders `provider.order` so endpoints advertising `reasoning_effort` come first (unknown capability next, non-supporting endpoints last). For an unscored model, an uncataloged fallback, or a session with no catalog data yet, no effort is injected and the model's own default applies.
 
 OpenCode calls its selectable depths **variants** (`provider/model#variant`): named presets that OpenCode applies to the request. On OpenRouter, an effort variant sets `reasoning.effort` too, but a variant can also change headers or other body fields. `default` means "no variant selected", not a reasoning level.
 
@@ -129,13 +129,13 @@ On an alias request, an explicit `#variant` or a request body that already sets 
 
 | Session model | OpenCode variant | Who sets the effort |
 |---|---|---|
-| `openrouter/model-compare/balanced` | `default` | The plugin, from `quality_effort` |
+| `openrouter/model-compare/balanced` | `default` | The plugin, from `reasoning.preferred_effort` (falls back to `quality_effort` on pre-update catalogs) |
 | `openrouter/model-compare/balanced#high` | `high` | OpenCode, from the variant |
 | `openrouter/<model>` (bare or `#variant`) | `default` or `<variant>` | OpenCode or the model default; the plugin leaves concrete models alone |
 
-A bare alias can show `default` while the request runs at `high`. The plugin's effort applies to the request, not the variant label; `alt+e` shows what the last request actually asked for.
+A bare alias can show `default` while the request runs at `high`. The plugin's effort applies to the request, not the variant label; `alt+e` shows what the last request actually asked for (marking assumed targets from unlabeled AA measurements with `(assumed)` and warning when the served endpoint is known not to support `reasoning_effort`).
 
-Aliases inherit variants from their current pick. If a refresh switches that pick to a model without your chosen `#variant`, the variant can become unavailable: the TUI drops it on the next prompt, while headless and API turns fail with a `Variant unavailable` error. Keep alias bindings in `opencode.jsonc` and agent frontmatter bare, and use `#variant` on an alias only as a temporary session override. In the `alt+shift+m` report dialog, the `variant` column lists the scored depth when OpenRouter supports selecting that effort (`-` otherwise); pressing `return` switches to that concrete model (adding `#<variant>` when OpenCode offers it, or noting when that variant is unavailable).
+Aliases inherit variants from their current pick. If a refresh switches that pick to a model without your chosen `#variant`, the variant can become unavailable: the TUI drops it on the next prompt, while headless and API turns fail with a `Variant unavailable` error. Keep alias bindings in `opencode.jsonc` and agent frontmatter bare, and use `#variant` on an alias only as a temporary session override. In the `/model-compare` text report, assumed targets from unlabeled AA scores carry `· <effort> (assumed)`. In the `alt+shift+m` report dialog, the `variant` column lists the target depth (`<effort>~` with a footer legend when assumed, `-` when unpinned); pressing `return` switches to that concrete model (adding `#<variant>` when OpenCode offers it, or noting when that variant is unavailable).
 
 
 ## Troubleshooting

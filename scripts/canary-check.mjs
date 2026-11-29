@@ -27,6 +27,9 @@ export const EXPECTED_SCHEMA_VERSION = 6
 
 const COMPONENTS = ["quality", "price", "context", "age"]
 const PRIORITIES = ["balanced", "price", "quality"]
+const GATEWAY_EFFORTS = new Set(["max", "xhigh", "high", "medium", "low", "minimal", "none"])
+const EFFORT_BASIS_VALUES = new Set(["measured", "unlabeled"])
+const PREFERRED_EFFORT_KEYS = ["preferred_effort", "effort_basis", "highest_supported"]
 
 function isPlainObject(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -97,9 +100,9 @@ export function checkCanary(catalog) {
       }
     }
     // The depth contract: quality_effort names the effort behind a scored
-    // quality, and every entry carries a reasoning block whose depths the
-    // plugin reads for display. A scored model without an effort would make
-    // the alias run at OpenRouter's default, not the depth its score means.
+    // quality (or null only for a promoted unlabeled AA index with a finite
+    // reasoning.aa_unlabeled record), and every entry carries a reasoning
+    // block whose depths the plugin reads for display.
     if (!Object.hasOwn(model, "quality_effort")) {
       return { ok: false, reason: `${where}: quality_effort is missing` }
     }
@@ -109,17 +112,73 @@ export function checkCanary(catalog) {
     ) {
       return { ok: false, reason: `${where}: quality_effort must be a non-empty string or null` }
     }
-    if (model.quality !== null && model.quality_effort === null) {
-      return { ok: false, reason: `${where}: quality is scored but quality_effort is null` }
-    }
     if (!isPlainObject(model.reasoning)) {
       return { ok: false, reason: `${where}: reasoning is missing or not an object` }
+    }
+    if (model.quality !== null && model.quality_effort === null) {
+      const unlabeled = model.reasoning.aa_unlabeled
+      if (!isPlainObject(unlabeled) || !Number.isFinite(unlabeled.index)) {
+        return {
+          ok: false,
+          reason: `${where}: quality is scored but quality_effort is null without reasoning.aa_unlabeled`,
+        }
+      }
     }
     if (
       !Array.isArray(model.reasoning.supported_efforts) ||
       model.reasoning.supported_efforts.some((effort) => typeof effort !== "string")
     ) {
       return { ok: false, reason: `${where}: reasoning.supported_efforts is not an array of strings` }
+    }
+    if (PREFERRED_EFFORT_KEYS.some((key) => Object.hasOwn(model.reasoning, key))) {
+      for (const key of PREFERRED_EFFORT_KEYS) {
+        if (!Object.hasOwn(model.reasoning, key)) {
+          return { ok: false, reason: `${where}: reasoning.${key} is missing` }
+        }
+      }
+      const preferred = model.reasoning.preferred_effort
+      const basis = model.reasoning.effort_basis
+      const highest = model.reasoning.highest_supported
+      if (preferred !== null && (typeof preferred !== "string" || !GATEWAY_EFFORTS.has(preferred))) {
+        return { ok: false, reason: `${where}: reasoning.preferred_effort is invalid` }
+      }
+      if (basis !== null && (typeof basis !== "string" || !EFFORT_BASIS_VALUES.has(basis))) {
+        return { ok: false, reason: `${where}: reasoning.effort_basis is invalid` }
+      }
+      if ((preferred === null) !== (basis === null)) {
+        return {
+          ok: false,
+          reason: `${where}: reasoning.preferred_effort and effort_basis must both be null or both be set`,
+        }
+      }
+      if (highest !== null && (typeof highest !== "string" || !GATEWAY_EFFORTS.has(highest))) {
+        return { ok: false, reason: `${where}: reasoning.highest_supported is invalid` }
+      }
+      if (basis === "unlabeled" && preferred === "none") {
+        return { ok: false, reason: `${where}: reasoning unlabeled preferred_effort cannot be 'none'` }
+      }
+      if (model.reasoning.mandatory === true && (preferred === "none" || highest === "none")) {
+        return { ok: false, reason: `${where}: mandatory reasoning cannot prefer/select 'none'` }
+      }
+      const supported = model.reasoning.supported_efforts
+      if (supported.length > 0) {
+        if (preferred !== null && !supported.includes(preferred)) {
+          return { ok: false, reason: `${where}: preferred_effort not in supported_efforts` }
+        }
+        if (highest !== null && !supported.includes(highest)) {
+          return { ok: false, reason: `${where}: highest_supported not in supported_efforts` }
+        }
+      } else {
+        if (highest !== null) {
+          return { ok: false, reason: `${where}: highest_supported must be null when supported_efforts is empty` }
+        }
+        if (
+          preferred !== null &&
+          !(preferred === "none" && basis === "measured" && model.reasoning.mandatory !== true)
+        ) {
+          return { ok: false, reason: `${where}: preferred_effort invalid for empty supported_efforts` }
+        }
+      }
     }
     if (!Array.isArray(model.reasoning.depths)) {
       return { ok: false, reason: `${where}: reasoning.depths is not an array` }

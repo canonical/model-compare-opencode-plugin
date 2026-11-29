@@ -342,6 +342,9 @@ function toReportEntries(raw: unknown): ReportEntry[] {
         score: typeof entry.score === "string" ? sanitizeCatalogText(entry.score) : "-",
         quality: typeof entry.quality === "string" ? entry.quality : "-",
         effort: typeof entry.effort === "string" ? entry.effort : "",
+        ...(entry.effortBasis === "measured" || entry.effortBasis === "unlabeled"
+          ? { effortBasis: entry.effortBasis }
+          : {}),
         alternative:
           typeof entry.alternative === "string" ? sanitizeCatalogText(entry.alternative) : "",
         price: typeof entry.price === "string" ? entry.price : "-",
@@ -418,11 +421,26 @@ function toEndpointAttribute(raw: unknown): EndpointAttribute | null {
 // optional; an object with neither is no info at all.
 function toEndpointInfo(raw: unknown): EndpointInfo | null {
   if (typeof raw !== "object" || raw === null) return null
-  const info = raw as { quantization?: unknown; effort?: unknown }
+  const info = raw as {
+    quantization?: unknown
+    effort?: unknown
+    effortBasis?: unknown
+    effortMayBeIgnored?: unknown
+  }
   const quantization = toEndpointAttribute(info.quantization)
   const effort = toEndpointAttribute(info.effort)
-  if (quantization === null && effort === null) return null
-  return { quantization, effort }
+  const effortMayBeIgnored = info.effortMayBeIgnored === true
+  if (quantization === null && effort === null && !effortMayBeIgnored) return null
+  const effortBasis =
+    info.effortBasis === "measured" || info.effortBasis === "unlabeled"
+      ? info.effortBasis
+      : undefined
+  return {
+    quantization,
+    effort,
+    ...(effort !== null && effortBasis !== undefined ? { effortBasis } : {}),
+    ...(effortMayBeIgnored ? { effortMayBeIgnored: true } : {}),
+  }
 }
 
 // The toast's display form for one attribute: the value plus its relation to
@@ -1301,17 +1319,21 @@ export default Plugin.define({
       // Sanitize cell strings at render time (F-20) rather than in
       // toReportEntries so `entry.effort` stays raw for gatewayEffort() below.
       const qualText = (entry: ReportEntry): string => sanitizeCatalogText(entry.quality)
-      const effortText = (entry: ReportEntry): string => sanitizeCatalogText(entry.effort) || "-"
+      const effortText = (entry: ReportEntry): string => {
+        const effort = sanitizeCatalogText(entry.effort)
+        if (effort === "") return "-"
+        return entry.effortBasis === "unlabeled" ? `${effort}~` : effort
+      }
       const priceText = (entry: ReportEntry): string => sanitizeCatalogText(entry.price)
       // Quality is a one-decimal AA index (max "100.0"); the caps leave the
       // row budget intact (see `fixed` below) while fitting real values:
       // "10.00/100.00" (price).
       const qualW = colW(data.entries.map(qualText), "qual".length, 5)
-      // The variant column keeps the old status line's 7-column clamp: the
-      // effort labels are short ("max", "high", "medium"), and a hostile
-      // catalog string is truncated in display columns (see cell) so it
-      // cannot push the row past its budget.
-      const variantW = 7
+      // The variant column keeps the 7-column status-line width for ordinary
+      // efforts and expands to 8 when "minimal~" is present so the assumed-
+      // effort marker is never truncated; hostile catalog strings are capped at
+      // 8 display columns (see cell) so they cannot push the row past budget.
+      const variantW = colW(data.entries.map(effortText), "variant".length, 8)
       const priceW = colW(data.entries.map(priceText), "$ in/out".length, 13)
       // A cell wider than its clamped column is truncated to fit — measured
       // in terminal COLUMNS (strWidth), not string length: a 7-code-point
@@ -1341,8 +1363,8 @@ export default Plugin.define({
       // Prices use padEnd (not padStart): padded to a common width the
       // right edges stay flush while the fixed 2-space gap between columns
       // stays exactly 2 (padStart pushed each value right by its slack).
-      // Column caps keep the budget even for hostile strings: 5+7+13 plus
-      // the three 2-char gaps = 31, leaving the rest for the name (the name
+      // Column caps keep the budget even for hostile strings: 5+8+13 plus
+      // the three 2-char gaps = 32, leaving the rest for the name (the name
       // column shrinks first for real content). The 3-char row indent is part
       // of the contentW budget (the -8 above), not of `fixed`.
       const fixed = 2 + qualW + 2 + variantW + 2 + priceW
@@ -1399,6 +1421,13 @@ export default Plugin.define({
       // tall (the alt+e toast carries the same capture).
       const footerLines: string[] = []
       if (data.steeringNote !== null) footerLines.push(data.steeringNote)
+      if (
+        data.entries.some(
+          (entry) => entry.effortBasis === "unlabeled" && sanitizeCatalogText(entry.effort) !== "",
+        )
+      ) {
+        footerLines.push("~ = assumed effort (scored without an effort label)")
+      }
       showListDialog(
         `Model Compare — top 5 (data age: ${data.age ?? "unknown"})`,
         rows,
@@ -1712,7 +1741,14 @@ export default Plugin.define({
             lines.push(`quantization: ${formatEndpointAttribute(info.quantization)}`)
           }
           if (info?.effort !== null && info?.effort !== undefined) {
-            lines.push(`effort: ${formatEndpointAttribute(info.effort)}`)
+            const formatted = formatEndpointAttribute(info.effort)
+            const withBasis =
+              info.effortBasis === "unlabeled"
+                ? formatted.endsWith(")")
+                  ? `${formatted.slice(0, -1)}; assumed)`
+                  : `${formatted} (assumed)`
+                : formatted
+            lines.push(`effort: ${withBasis}`)
           }
           lines.push(
             capture.steering === "in-order"
@@ -1721,6 +1757,9 @@ export default Plugin.define({
                 ? "steering: ! NOT in order"
                 : "steering: unknown",
           )
+          if (info?.effortMayBeIgnored === true) {
+            lines.push("note: served endpoint may ignore reasoning effort")
+          }
           notify(lines.join("\n"))
         } catch (error) {
           notify(
