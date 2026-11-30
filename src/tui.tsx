@@ -484,7 +484,7 @@ export default Plugin.define({
     const location = context.location ?? context.data.location.default()
     const here = (location as { directory?: string } | undefined)?.directory
 
-    const notify = (message: string, variant: "success" | "error" = "success") =>
+    const notify = (message: string, variant: "success" | "error" | "info" = "success") =>
       context.ui.toast.show({ title: "model-compare", message, variant, duration: TOAST_MS })
 
     // Durable TUI preferences (the warning's "Don't show again"). Plugin
@@ -1822,8 +1822,9 @@ export default Plugin.define({
     // The last-reply toast: alt+e toasts the CURRENT session's most recent
     // primary HTTP reply (model, API provider, served endpoint or `unknown`,
     // optional quantization/effort, and tri-state steering: `in order`,
-    // `! NOT in order`, or `unknown`). Silent when nothing was captured for
-    // the session (and with no session open there is nothing to look up).
+    // `! NOT in order`, or `unknown`). With no session open, or a session
+    // with no captured reply yet, an info toast explains why there is
+    // nothing to show instead of failing silently.
     const endpointCommand: KeymapCommand = {
       id: "model-compare.endpoint",
       title: "Last served endpoint",
@@ -1832,8 +1833,11 @@ export default Plugin.define({
       palette: true,
       run: async () => {
         const sessionID = currentSessionID()
-        if (sessionID === null) return
         const seq = ++endpointRequestSeq
+        if (sessionID === null) {
+          notify("no session open - open a session to inspect its last response", "info")
+          return
+        }
         // The capture lives in the SESSION's directory's plugin instance —
         // the hook records the reply where the session's requests run — and a
         // tab's session can live in a worktree. Routing the lookup to this
@@ -1851,7 +1855,10 @@ export default Plugin.define({
             | { capture?: unknown; endpointInfo?: unknown }
             | undefined
           const capture = toCapture(payload?.capture)
-          if (capture === null) return
+          if (capture === null) {
+            notify("no response captured for this session yet", "info")
+            return
+          }
           const info = toEndpointInfo(payload?.endpointInfo)
           // Decoupled from lastResponseLine (which stays transcript-only):
           // toCapture and formatEndpointAttribute already flatten every

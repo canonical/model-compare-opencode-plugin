@@ -2375,25 +2375,56 @@ describe("the alt+e toast (last reply)", () => {
     ])
   })
 
-  test("alt+e rejects captures with missing or control-only provider or model", async () => {
+  test("alt+e registers both the keybind and palette entry", async () => {
+    active = await activate()
+    const command = active.command("model-compare.endpoint") as Command & {
+      bind?: string
+      palette?: boolean
+      title?: string
+    }
+
+    expect(command.bind).toBe("alt+e")
+    expect(command.palette).toBe(true)
+    expect(command.title).toBe("Last served endpoint")
+  })
+
+  test("alt+e shows no-capture guidance for missing or control-only provider or model", async () => {
     active = await activate()
     active.state.route = { type: "session", sessionID: "s1" }
     for (const bad of [
-      null,
+      undefined,
       { provider: "", endpoint: "Novita", model: "acme/alpha", steering: "in-order" },
       { provider: "\u0000\n", endpoint: "Novita", model: "acme/alpha", steering: "in-order" },
       { provider: "openrouter", endpoint: "Novita", model: "\u0007 ", steering: "in-order" },
       { endpoint: "Novita", model: "acme/alpha", steering: "in-order" },
     ]) {
-      active.reportPayload.capture = bad
+      active.toasts.length = 0
+      if (bad === undefined) delete active.reportPayload.capture
+      else active.reportPayload.capture = bad
       await active.command("model-compare.endpoint").run()
       await drain()
-    }
 
-    expect(active.toasts).toEqual([])
+      expect(active.toasts).toEqual([
+        { message: "no response captured for this session yet", variant: "info" },
+      ])
+    }
   })
 
-  test("alt+e with no session open fetches nothing and toasts nothing", async () => {
+  test("alt+e toasts no-capture guidance when the session has no captured reply", async () => {
+    active = await activate()
+    active.state.route = { type: "session", sessionID: "s1" }
+    active.reportPayload.capture = null
+    await drain()
+
+    await active.command("model-compare.endpoint").run()
+    await drain()
+
+    expect(active.toasts).toEqual([
+      { message: "no response captured for this session yet", variant: "info" },
+    ])
+  })
+
+  test("alt+e with no session open toasts guidance and fetches nothing", async () => {
     active = await activate()
     active.state.route = undefined // the opening screen: no session to look up
     await drain()
@@ -2402,7 +2433,82 @@ describe("the alt+e toast (last reply)", () => {
     await drain()
 
     expect(active.report).not.toHaveBeenCalled()
-    expect(active.toasts).toEqual([])
+    expect(active.toasts).toEqual([
+      { message: "no session open - open a session to inspect its last response", variant: "info" },
+    ])
+  })
+
+  test("alt+e on the home route toasts no-session guidance and fetches nothing", async () => {
+    active = await activate()
+    active.state.route = { type: "home" }
+    await drain()
+
+    await active.command("model-compare.endpoint").run()
+    await drain()
+
+    expect(active.report).not.toHaveBeenCalled()
+    expect(active.toasts).toEqual([
+      { message: "no session open - open a session to inspect its last response", variant: "info" },
+    ])
+  })
+
+  test("alt+e toasts an error when the report RPC rejects", async () => {
+    const harness = makeHarness()
+    harness.state.route = { type: "session", sessionID: "s1" }
+    harness.report.mockRejectedValueOnce(new Error("quota"))
+    active = await activate(harness)
+
+    await active.command("model-compare.endpoint").run()
+    await drain()
+
+    expect(active.toasts).toEqual([
+      { message: "endpoint lookup failed: quota", variant: "error" },
+    ])
+  })
+
+  test("alt+e supersedes an earlier in-flight RPC on rapid repeated presses", async () => {
+    const harness = makeHarness()
+    harness.state.route = { type: "session", sessionID: "s1" }
+    let resolveFirst!: (value: typeof harness.reportPayload) => void
+    harness.report
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveFirst = resolve
+          }),
+      )
+      .mockResolvedValueOnce({
+        capture: {
+          provider: "openrouter",
+          endpoint: "DeepInfra",
+          model: "acme/beta",
+          steering: "in-order",
+        },
+      })
+    active = await activate(harness)
+
+    const first = active.command("model-compare.endpoint").run()
+    await drain()
+    await active.command("model-compare.endpoint").run()
+    await drain()
+
+    resolveFirst({
+      capture: {
+        provider: "openrouter",
+        endpoint: "Novita",
+        model: "acme/alpha",
+        steering: "in-order",
+      },
+    })
+    await first
+    await drain()
+
+    expect(active.toasts).toEqual([
+      {
+        message: "last response: acme/beta\nprovider: openrouter\nendpoint: DeepInfra\nsteering: in order",
+        variant: "success",
+      },
+    ])
   })
 
   test("alt+e looks up the CURRENT session's capture, not a stale one", async () => {
@@ -3436,6 +3542,83 @@ describe("TUI lifecycle, async guards, and per-instance dialog state (M8)", () =
     await drain()
 
     expect(active.toasts).toEqual([])
+  })
+
+  test("alt+e drops a stale null-capture RPC reply when the active session changes mid-await", async () => {
+    const harness = makeHarness()
+    harness.state.route = { type: "session", sessionID: "s1" }
+    let resolveRpc!: (value: typeof harness.reportPayload) => void
+    harness.report.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveRpc = resolve
+        }),
+    )
+    active = await activate(harness)
+
+    const pending = active.command("model-compare.endpoint").run()
+    await drain()
+    active.state.route = { type: "session", sessionID: "s2" }
+    resolveRpc({ capture: null })
+    await pending
+    await drain()
+
+    expect(active.toasts).toEqual([])
+  })
+
+  test("alt+e drops a null-capture RPC reply after the plugin is disposed", async () => {
+    const harness = makeHarness()
+    harness.state.route = { type: "session", sessionID: "s1" }
+    let resolveRpc!: (value: typeof harness.reportPayload) => void
+    harness.report.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveRpc = resolve
+        }),
+    )
+    active = await activate(harness)
+
+    const pending = active.command("model-compare.endpoint").run()
+    await drain()
+    const inst = active
+    active = undefined
+    inst.cleanup()
+    inst.disposeRender()
+    resolveRpc({ capture: null })
+    await pending
+    await drain()
+
+    expect(harness.toasts).toEqual([])
+  })
+
+  test("alt+e with no session open supersedes an earlier in-flight session RPC", async () => {
+    const harness = makeHarness()
+    harness.state.route = { type: "session", sessionID: "s1" }
+    let resolveRpc!: (value: typeof harness.reportPayload) => void
+    harness.report.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveRpc = resolve
+        }),
+    )
+    active = await activate(harness)
+
+    const pending = active.command("model-compare.endpoint").run()
+    await drain()
+    // Leave s1 for home, press alt+e there, then return to s1 before the first RPC settles.
+    active.state.route = { type: "home" }
+    await active.command("model-compare.endpoint").run()
+    await drain()
+    active.state.route = { type: "session", sessionID: "s1" }
+    resolveRpc({
+      capture: { provider: "openrouter", endpoint: "Novita", model: "acme/alpha", steering: "in-order" },
+    })
+    await pending
+    await drain()
+
+    expect(active.toasts).toEqual([
+      { message: "no session open - open a session to inspect its last response", variant: "info" },
+    ])
   })
 
   test("opening-screen report RPC drops its dialog if user navigates into a session mid-await", async () => {
