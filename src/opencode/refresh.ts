@@ -304,27 +304,30 @@ export function createTick(
     const runnable = await runnableSet(ctx)
     if (isStopped()) return
 
+    // A zero-model catalog carries no runnable candidates and no authoritative
+    // weight bucket (its empty `weights` would otherwise fall back to
+    // DEFAULT_WEIGHTS, colliding with a full-quality bucket). Treat it as §9
+    // last-known-good: keep `state.pins` and `state.sourced`, skip pin-bucket
+    // reads/writes, and do not overwrite the cached doc.
+    const emptyDoc = result !== null && result.sourced.doc.models.length === 0
+    const usable = emptyDoc ? null : result
+
     // Read the current document's own pin bucket from storage before planning
     // so cache-era bumps, source switches, and quality-bucket transitions
     // preserve stored pins and never seed a pin across different weight buckets.
     let pinsForPlan: Partial<Record<Priority, Pin>>
-    if (result) {
-      const storedPins = await readPinsForDoc(ctx.storage, result.sourced.doc, config, isStopped)
+    if (usable) {
+      const storedPins = await readPinsForDoc(ctx.storage, usable.sourced.doc, config, isStopped)
       if (isStopped()) return
-      const newHasWeights = Object.keys(result.sourced.doc.weights).length > 0
       pinsForPlan = {}
       for (const p of PRIORITIES) {
         if (storedPins[p] !== undefined) {
           pinsForPlan[p] = storedPins[p]
         } else if (state.sourced !== null && state.pins[p] !== undefined) {
           const oldKey = pinKey(p, effectiveWeights(state.sourced.doc, p, config.weights[p]).weights)
-          const newKey = pinKey(p, effectiveWeights(result.sourced.doc, p, config.weights[p]).weights)
-          // Carry the last-known-good pin across when the keys match OR when
-          // the new document publishes no weights at all (e.g. an empty
-          // catalog has no weight bucket of its own, so §9 last-known-good
-          // pins must survive). Reject cross-bucket carry-over only when the
-          // new document defines its own distinct weight bucket.
-          if (oldKey === newKey || !newHasWeights) pinsForPlan[p] = state.pins[p]
+          const newKey = pinKey(p, effectiveWeights(usable.sourced.doc, p, config.weights[p]).weights)
+          // Carry the last-known-good pin across only when the weight buckets match.
+          if (oldKey === newKey) pinsForPlan[p] = state.pins[p]
         }
       }
     } else {
@@ -334,7 +337,7 @@ export function createTick(
     const tickNow = deps.now()
     const next = planPicks({
       config,
-      doc: result?.sourced.doc ?? null,
+      doc: usable?.sourced.doc ?? null,
       runnable,
       pins: pinsForPlan,
       now: tickNow,
@@ -345,19 +348,19 @@ export function createTick(
     // with the state untouched, and the next tick simply redoes the pass.
     // Re-check abandonment/disposal before every individual write so an
     // abandoned or unloaded tick never writes stale data to storage.
-    if (result) {
+    if (usable) {
       for (const { key, pin } of next.writes) {
         if (isStopped()) return
         await writeRecord(ctx.storage, key, pin)
       }
       if (isStopped()) return
-      await writeCachedDoc(ctx.storage, result.identity, result.sourced)
+      await writeCachedDoc(ctx.storage, usable.identity, usable.sourced)
     }
     if (isStopped()) return
 
     const retriedRegistry = dueRegistryRetryPriorities(next, runnable, tickStart)
     const changed = differsFromApplied(state, next) || needsReloadRetry || retriedRegistry.length > 0
-    if (result) state.sourced = result.sourced
+    if (usable) state.sourced = usable.sourced
     adoptPlan(state, next, false)
     warnDisabledAliases(next.enabled, "refresh")
     if (changed) {
@@ -387,9 +390,11 @@ export function createTick(
     }
     console.warn(
       "[model-compare]",
-      result
-        ? `refresh complete: source=${result.source} fromCache=${result.fromCache} changed=${changed}`
-        : `refresh failed; resolved without a fresh catalog: changed=${changed}`,
+      usable
+        ? `refresh complete: source=${usable.source} fromCache=${usable.fromCache} changed=${changed}`
+        : emptyDoc
+          ? `refresh returned an empty catalog; preserved last-known-good picks: changed=${changed}`
+          : `refresh failed; resolved without a fresh catalog: changed=${changed}`,
     )
   }
 }

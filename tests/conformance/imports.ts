@@ -21,19 +21,6 @@ src = sys.stdin.read()
 tree = ast.parse(src)
 parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
 
-# The one non-literal getattr shape the audit accepts: proxy delegation inside
-# __getattr__, where the attribute name is exactly that method's name argument
-# (vendored 0.7.13's bounded redirect file wrapper). Everything else must be a
-# literal attribute or is a violation.
-def getattr_name_param(node):
-    cur = node
-    while cur in parents:
-        cur = parents[cur]
-        if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef)) and cur.name == "__getattr__":
-            args = cur.args.args
-            return args[1].arg if len(args) >= 2 else None
-    return None
-
 imports = []
 violations = []
 
@@ -64,6 +51,8 @@ FORBIDDEN_ATTRS = {
     "__mro__",
     "__code__",
     "__closure__",
+    "__getattr__",
+    "__getattribute__",
 }
 DANGEROUS_GETATTR_TARGETS = {"__builtins__", "builtins", "importlib", "sys"}
 DANGEROUS_GETATTR_ATTRS = {
@@ -79,12 +68,70 @@ DANGEROUS_GETATTR_ATTRS = {
     "__mro__",
     "__code__",
     "__closure__",
+    "__getattr__",
+    "__getattribute__",
     "exec",
     "eval",
     "compile",
     "import_module",
     "modules",
 }
+
+# The one non-literal getattr shape the audit accepts: a plain class-method
+# proxy wrapper whose sole body statement is \`return getattr(self.<attr>, name)\`
+# (vendored 0.7.13's bounded redirect file wrapper). Everything else must use a
+# literal attribute name or is a violation.
+def is_proxy_delegation(node):
+    if (
+        len(node.args) != 2
+        or bool(node.keywords)
+        or any(isinstance(a, ast.Starred) for a in node.args)
+    ):
+        return False
+    ret = parents.get(node)
+    if not (isinstance(ret, ast.Return) and ret.value is node):
+        return False
+    # Stop the ancestor walk at the first enclosing scope boundary so nested
+    # defs/lambdas/classes inside __getattr__ can never inherit the exemption.
+    cur = node
+    enclosing = None
+    while cur in parents:
+        cur = parents[cur]
+        if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
+            enclosing = cur
+            break
+    if not (
+        isinstance(enclosing, ast.FunctionDef)
+        and enclosing.name == "__getattr__"
+        and not enclosing.decorator_list
+        and len(enclosing.body) == 1
+        and enclosing.body[0] is ret
+    ):
+        return False
+    cls = parents.get(enclosing)
+    if not (isinstance(cls, ast.ClassDef) and enclosing in cls.body):
+        return False
+    args = enclosing.args
+    if (
+        len(args.args) != 2
+        or args.posonlyargs
+        or args.kwonlyargs
+        or args.vararg is not None
+        or args.kwarg is not None
+        or args.defaults
+        or args.kw_defaults
+    ):
+        return False
+    self_param, name_param = args.args[0].arg, args.args[1].arg
+    target, attr_arg = node.args[0], node.args[1]
+    return (
+        isinstance(target, ast.Attribute)
+        and isinstance(target.value, ast.Name)
+        and target.value.id == self_param
+        and target.attr not in FORBIDDEN_ATTRS
+        and isinstance(attr_arg, ast.Name)
+        and attr_arg.id == name_param
+    )
 
 def walk_order(node):
     yield node
@@ -160,10 +207,7 @@ for node in walk_order(tree):
                 and target.func.id in ("globals", "locals", "vars")
             ):
                 violations.append(f"line {node.lineno}: getattr on {target.func.id}()")
-            proxy_delegation = (
-                isinstance(attr_arg, ast.Name)
-                and getattr_name_param(node) == attr_arg.id
-            )
+            proxy_delegation = is_proxy_delegation(node)
             if not (isinstance(attr_arg, ast.Constant) and isinstance(attr_arg.value, str)) and not proxy_delegation:
                 violations.append(f"line {node.lineno}: getattr with non-literal attribute name")
             elif isinstance(attr_arg, ast.Constant) and attr_arg.value in DANGEROUS_GETATTR_ATTRS:

@@ -410,7 +410,10 @@ export async function fetchRemote(
   }
 
   const identity = remoteIdentity(url)
-  const cached = await readCachedDoc(storage, identity)
+  const rawCached = await readCachedDoc(storage, identity)
+  // Ignore any pre-existing empty cached doc so it cannot trap the cache for
+  // a full TTL or masquerade as a usable fallback.
+  const cached = rawCached !== null && rawCached.doc.models.length > 0 ? rawCached : null
   if (callerSignal?.aborted) {
     throw new Error("remote source failed: aborted")
   }
@@ -436,7 +439,10 @@ export async function fetchRemote(
   }
   if (attempt.ok) {
     const { doc, acquiredAt, warnings } = attempt.sourced
-    await writeCachedDoc(storage, identity, { doc, acquiredAt })
+    // Do not persist a zero-model catalog over the last usable cached document.
+    if (doc.models.length > 0) {
+      await writeCachedDoc(storage, identity, { doc, acquiredAt })
+    }
     return { doc, acquiredAt, warnings, fromCache: false }
   }
   if (cached !== null) {
