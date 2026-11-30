@@ -82,7 +82,7 @@ Note that an agent's frontmatter `model` applies to subagent launches everywhere
 | `alt+m` | Open the current-picks dialog for `balanced`, `price`, and `quality` |
 | `alt+shift+m` | Open the top-5 report dialog (same as `/model-compare`) |
 | `alt+u` | Switch the session to your `defaultPriority` pick (same as `/use-best`) |
-| `alt+e` | Show a toast with the provider, endpoint, quantization, effort, and steering status of the session's last reply |
+| `alt+e` | Show a toast with the provider, endpoint, quantization, effort, and steering status of the session's last reply (or an info toast when there is no session or captured reply to show) |
 
 Both dialogs and `alt+u` also work on OpenCode's opening screen before a session exists: selecting a priority or model creates and opens a new session bound to that choice. The TUI footer shows `MC: balanced → <pick>` as a compact status indicator, and toasts announce pick changes when a refresh flips an alias.
 
