@@ -397,6 +397,32 @@ describe("fetchRemote", () => {
     expect(result.acquiredAt).toBeGreaterThanOrEqual(staleAt + TTL)
     expect(fetcher.calls()).toBe(1)
   })
+
+  test("a fetched zero-model catalog does not overwrite a previously cached usable document", async () => {
+    const { storage, map } = memoryStorage()
+    const staleAt = NOW - 10 * TTL
+    const seeded = await seedCache(storage, staleAt)
+    const emptyRaw = {
+      schema_version: 6,
+      generated_at: "2026-10-12T00:00:00+00:00",
+      models: [],
+    }
+    const fetcher = fetchReturns(JSON.stringify(emptyRaw))
+
+    const result = await fetchRemote(REMOTE_URL, storage, {
+      fetch: fetcher.fetch,
+      now: () => NOW,
+    })
+
+    expect(result.fromCache).toBe(false)
+    expect(result.doc.models).toEqual([])
+    expect(map.get(DOC_CACHE_KEY)).toEqual({
+      v: 2,
+      source: remoteIdentity(REMOTE_URL),
+      doc: seeded,
+      acquiredAt: staleAt,
+    })
+  })
 })
 
 describe("fetchRemote body cap (hostile catalogURL hardening)", () => {

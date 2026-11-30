@@ -74,6 +74,7 @@ describe("resolve — fresh catalog", () => {
     expect(r.targetId).toBe("a/best")
     expect(r.source).toBe("pick")
     expect(r.pin).toEqual({ v: 1, id: "a/best", since: NOW })
+    expect(r.persist).toBe(true)
     expect(r.notices).toEqual([])
   })
 
@@ -85,6 +86,20 @@ describe("resolve — fresh catalog", () => {
     expect(r.targetId).toBe("a/next")
     expect(r.source).toBe("pick")
     expect(r.pin).toEqual({ v: 1, id: "a/next", since: NOW })
+    expect(r.persist).toBe(true)
+  })
+
+  test("keeps the pin unchanged without persisting when it is still the top candidate and not expired", () => {
+    const stored = pin("a/pin", NOW - 1000)
+    const r = resolveOver({
+      catalog: catalog([entry("a/pin", 0.9), entry("a/rival", 0.4)], ["a/pin", "a/rival"]),
+      stored,
+    })
+    expect(r.targetId).toBe("a/pin")
+    expect(r.source).toBe("pin")
+    expect(r.pin).toEqual(stored)
+    expect(r.persist).toBe(false)
+    expect(r.notices).toEqual([])
   })
 
   test("keeps the pin when the challenger leads by less than minLead", () => {
@@ -97,6 +112,7 @@ describe("resolve — fresh catalog", () => {
     expect(r.targetId).toBe("a/pin")
     expect(r.source).toBe("pin")
     expect(r.pin).toEqual(stored) // since unchanged
+    expect(r.persist).toBe(false)
     expect(r.notices).toEqual([])
   })
 
@@ -110,6 +126,7 @@ describe("resolve — fresh catalog", () => {
     expect(r.targetId).toBe("a/rival")
     expect(r.source).toBe("pick")
     expect(r.pin).toEqual({ v: 1, id: "a/rival", since: NOW })
+    expect(r.persist).toBe(true)
     expect(r.notices).toEqual(["pin switched: a/pin → a/rival"])
   })
 
@@ -125,6 +142,7 @@ describe("resolve — fresh catalog", () => {
     expect(r.targetId).toBe("a/rival")
     expect(r.source).toBe("pick")
     expect(r.pin).toEqual({ v: 1, id: "a/rival", since: NOW })
+    expect(r.persist).toBe(true)
     expect(r.notices).toEqual(["pin switched: a/pin → a/rival"])
   })
 
@@ -138,6 +156,7 @@ describe("resolve — fresh catalog", () => {
     expect(r.targetId).toBe("a/pin")
     expect(r.source).toBe("pin")
     expect(r.pin).toEqual(stored)
+    expect(r.persist).toBe(false)
   })
 
   test("a pin older than pinDays switches to the best candidate and resets since", () => {
@@ -150,6 +169,7 @@ describe("resolve — fresh catalog", () => {
     expect(r.targetId).toBe("a/rival")
     expect(r.source).toBe("pick")
     expect(r.pin).toEqual({ v: 1, id: "a/rival", since: NOW })
+    expect(r.persist).toBe(true)
     expect(r.notices).toEqual(["pin switched: a/pin → a/rival"])
   })
 
@@ -166,6 +186,7 @@ describe("resolve — fresh catalog", () => {
     expect(r.targetId).toBe("a/pin")
     expect(r.source).toBe("pin")
     expect(r.pin).toEqual({ v: 1, id: "a/pin", since: NOW })
+    expect(r.persist).toBe(true)
     expect(r.notices).toEqual([])
   })
 
@@ -179,6 +200,7 @@ describe("resolve — fresh catalog", () => {
     expect(r.targetId).toBe("a/pin")
     expect(r.source).toBe("pin")
     expect(r.pin).toEqual(stored)
+    expect(r.persist).toBe(false)
     expect(r.notices).toEqual([])
   })
 
@@ -189,6 +211,7 @@ describe("resolve — fresh catalog", () => {
     // override key with a warning, which resolve forwards verbatim.
     expect(r.targetId).toBe("a/best")
     expect(r.source).toBe("pick")
+    expect(r.persist).toBe(true)
     expect(r.notices.length).toBe(1)
     expect(r.notices.join(" ")).toMatch(/age weight override/)
   })
@@ -201,7 +224,22 @@ describe("resolve — fresh catalog", () => {
     expect(r.targetId).toBeNull()
     expect(r.source).toBe("none")
     expect(r.pin).toBeNull()
+    expect(r.persist).toBe(false)
     expect(r.notices).toEqual([])
+  })
+
+  test("no runnable candidate with a fresh catalog and runnable fallback uses fallback without persisting", () => {
+    const stored = pin("a/gone", NOW - 1000)
+    const r = resolveOver({
+      catalog: catalog([entry("a/rival", 0.4)], ["a/rival"]),
+      stored,
+      fallback: "openrouter/a/fallback",
+      runnable: (id) => id === "a/fallback",
+    })
+    expect(r.targetId).toBe("a/fallback")
+    expect(r.source).toBe("fallback")
+    expect(r.pin).toEqual(stored)
+    expect(r.persist).toBe(false)
   })
 
   test("unnormalized published weights still evaluate minLead on the [0, 1] scale (M7)", () => {
@@ -235,6 +273,7 @@ describe("resolve — without a catalog", () => {
     expect(r.targetId).toBe("a/pin")
     expect(r.source).toBe("pin")
     expect(r.pin).toEqual(stored)
+    expect(r.persist).toBe(false)
     expect(r.notices).toEqual([])
   })
 
@@ -251,6 +290,7 @@ describe("resolve — without a catalog", () => {
     // §7.8: the fallback is never stored as a pin; the existing record stays
     // as last-known-good.
     expect(r.pin).toEqual(stored)
+    expect(r.persist).toBe(false)
     expect(r.notices).toEqual(["pin skipped: a/pin is not runnable", "fallback used: a/fallback"])
   })
 
@@ -262,6 +302,7 @@ describe("resolve — without a catalog", () => {
     expect(r.targetId).toBe("anthropic/claude-haiku-5.5")
     expect(r.source).toBe("fallback")
     expect(r.pin).toBeNull()
+    expect(r.persist).toBe(false)
     expect(r.notices).toEqual(["fallback used: anthropic/claude-haiku-5.5"])
   })
 
@@ -274,6 +315,7 @@ describe("resolve — without a catalog", () => {
     expect(r.targetId).toBeNull()
     expect(r.source).toBe("none")
     expect(r.pin).toBeNull()
+    expect(r.persist).toBe(false)
     expect(r.notices).toEqual([])
   })
 
@@ -285,6 +327,7 @@ describe("resolve — without a catalog", () => {
     expect(r.targetId).toBeNull()
     expect(r.source).toBe("none")
     expect(r.pin).toEqual(stored)
+    expect(r.persist).toBe(false)
     expect(r.notices).toEqual(["pin skipped: a/gone is not runnable"])
   })
 })

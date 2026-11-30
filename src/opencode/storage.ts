@@ -106,8 +106,11 @@ export async function writeCachedDoc(
   })
 }
 
-// The most recently acquired valid document among the given identities (setup
-// seeds from it; under `auto` either source may have produced it).
+// The most recently acquired valid non-empty document among the given
+// identities (setup seeds from it; under `auto` either source may have
+// produced it). Zero-model catalogs carry no usable candidates or
+// authoritative weight bucket, so they are skipped to keep `state.sourced` on
+// a usable catalog.
 export async function readNewestCachedDoc(
   storage: Storage,
   identities: readonly string[],
@@ -115,7 +118,13 @@ export async function readNewestCachedDoc(
   let newest: Sourced | null = null
   for (const identity of identities) {
     const cached = await readCachedDoc(storage, identity)
-    if (cached !== null && (newest === null || cached.acquiredAt > newest.acquiredAt)) newest = cached
+    if (
+      cached !== null &&
+      cached.doc.models.length > 0 &&
+      (newest === null || cached.acquiredAt > newest.acquiredAt)
+    ) {
+      newest = cached
+    }
   }
   return newest
 }

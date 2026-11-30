@@ -33,6 +33,11 @@ export type ResolveResult = {
   // null only when nothing was adopted and nothing is stored (§7.8 keeps the
   // fallback out of the pin; §9 skips, never deletes, an unrunnable record).
   pin: Pin | null
+  // True only when a fresh catalog adopted or re-adopted a runnable pick and
+  // the resulting pin record should be persisted under that catalog's weight
+  // bucket. Kept pins, fallbacks, no-catalog passes, and empty/unrunnable
+  // pools never persist.
+  persist: boolean
   notices: string[]
 }
 
@@ -67,10 +72,10 @@ function fallbackOrNone(
     const bare = bareModelId(fallback)
     if (runnable(bare)) {
       notices.push(`fallback used: ${bare}`)
-      return { targetId: bare, source: "fallback", pin: stored, notices }
+      return { targetId: bare, source: "fallback", pin: stored, persist: false, notices }
     }
   }
-  return { targetId: null, source: "none", pin: stored, notices }
+  return { targetId: null, source: "none", pin: stored, persist: false, notices }
 }
 
 export function resolve(input: ResolveInput): ResolveResult {
@@ -81,7 +86,7 @@ export function resolve(input: ResolveInput): ResolveResult {
   // runnable) → none. No rank-related notices — there is no ranking here.
   if (catalog === null) {
     if (stored && runnable(stored.id)) {
-      return { targetId: stored.id, source: "pin", pin: stored, notices }
+      return { targetId: stored.id, source: "pin", pin: stored, persist: false, notices }
     }
     if (stored) notices.push(`pin skipped: ${stored.id} is not runnable`)
     return fallbackOrNone(fallback, runnable, stored, notices)
@@ -100,7 +105,7 @@ export function resolve(input: ResolveInput): ResolveResult {
   // no-catalog path.
   if (best === null) {
     if (stored && runnable(stored.id)) {
-      return { targetId: stored.id, source: "pin", pin: stored, notices }
+      return { targetId: stored.id, source: "pin", pin: stored, persist: false, notices }
     }
     if (stored) notices.push(`pin skipped: ${stored.id} is not runnable`)
     return fallbackOrNone(fallback, runnable, stored, notices)
@@ -112,6 +117,7 @@ export function resolve(input: ResolveInput): ResolveResult {
     targetId: id,
     source: stored !== null && id === stored.id ? "pin" : "pick",
     pin: { v: 1, id, since: now },
+    persist: true,
     notices,
   })
 
@@ -138,7 +144,7 @@ export function resolve(input: ResolveInput): ResolveResult {
 
   // Nothing changed: keep the pin exactly as stored, clock untouched.
   if (best === stored.id) {
-    return { targetId: stored.id, source: "pin", pin: stored, notices }
+    return { targetId: stored.id, source: "pin", pin: stored, persist: false, notices }
   }
 
   // (c) Switch only when the challenger leads by ≥ minLead; both scores come
@@ -156,5 +162,5 @@ export function resolve(input: ResolveInput): ResolveResult {
     return adopt(best)
   }
 
-  return { targetId: stored.id, source: "pin", pin: stored, notices }
+  return { targetId: stored.id, source: "pin", pin: stored, persist: false, notices }
 }

@@ -40,7 +40,7 @@ function runVendorScript(
   args: string[],
 ): Promise<{ code: number | null; stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
-    const child = spawn("python3", [VENDOR_SCRIPT, ...args], { env: scriptEnv() })
+    const child = spawn("python3", ["-I", "-B", VENDOR_SCRIPT, ...args], { env: scriptEnv() })
     let stdout = ""
     let stderr = ""
     child.stdout?.on("data", (chunk: Buffer) => {
@@ -51,6 +51,24 @@ function runVendorScript(
     })
     child.on("error", reject)
     child.on("close", (code) => resolve({ code, stdout, stderr }))
+  })
+}
+
+function runPythonOffline(
+  code: string,
+): Promise<{ code: number | null; stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    const child = spawn("python3", ["-I", "-B", "-c", code], { env: scriptEnv() })
+    let stdout = ""
+    let stderr = ""
+    child.stdout?.on("data", (chunk: Buffer) => {
+      stdout += chunk
+    })
+    child.stderr?.on("data", (chunk: Buffer) => {
+      stderr += chunk
+    })
+    child.on("error", reject)
+    child.on("close", (exitCode) => resolve({ code: exitCode, stdout, stderr }))
   })
 }
 
@@ -356,23 +374,7 @@ print(json.dumps(doc))
 `
 
 test("offline build_catalog() with v0.7.3–v0.7.13 features passes validateCatalog, validateStoredCatalog, checkCanary, and score parity", async () => {
-  const { code, stdout, stderr } = await new Promise<{
-    code: number | null
-    stdout: string
-    stderr: string
-  }>((resolve, reject) => {
-    const child = spawn("python3", ["-B", "-c", OFFLINE_BUILD_CATALOG_PY], { env: scriptEnv() })
-    let out = ""
-    let err = ""
-    child.stdout?.on("data", (chunk: Buffer) => {
-      out += chunk
-    })
-    child.stderr?.on("data", (chunk: Buffer) => {
-      err += chunk
-    })
-    child.on("error", reject)
-    child.on("close", (exitCode) => resolve({ code: exitCode, stdout: out, stderr: err }))
-  })
+  const { code, stdout, stderr } = await runPythonOffline(OFFLINE_BUILD_CATALOG_PY)
   expect(code, stderr).toBe(0)
 
   const emitted = JSON.parse(stdout) as {
@@ -460,4 +462,151 @@ test("offline build_catalog() with v0.7.3–v0.7.13 features passes validateCata
   expect(unlabeledEntry).toMatchObject({ effort: "high", effortBasis: "unlabeled" })
 
   expect(overallMismatches(checked.catalog)).toEqual([])
+})
+
+const OFFLINE_SECURITY_GUARDS_PY = `
+import contextlib, gzip, importlib.util, io, json, socket, sys, urllib.error, urllib.request
+
+def forbid_network(*_args, **_kwargs):
+    raise AssertionError("unexpected network access during offline vendor guard tests")
+socket.create_connection = forbid_network
+
+spec = importlib.util.spec_from_file_location("model_compare", "vendor/model_compare.py")
+mc = importlib.util.module_from_spec(spec)
+sys.modules["model_compare"] = mc
+spec.loader.exec_module(mc)
+
+# 1. _require_https_url accepts https:// and rejects http://, missing host, invalid port.
+assert mc._require_https_url("https://model-compare.dev/catalog.json") == "https://model-compare.dev/catalog.json"
+for bad_url in (
+    "http://model-compare.dev/catalog.json",
+    "ftp://model-compare.dev/catalog.json",
+    "https:///catalog.json",
+    "https://model-compare.dev:99999/catalog.json",
+):
+    try:
+        mc._require_https_url(bad_url)
+    except urllib.error.URLError:
+        pass
+    else:
+        raise AssertionError(f"_require_https_url accepted {bad_url!r}")
+
+# 2. _decompress_gzip_bounded enforces truncation, byte cap, and member cap.
+payload = gzip.compress(b"hello bounded gzip")
+assert mc._decompress_gzip_bounded(payload, max_bytes=64, max_members=2) == b"hello bounded gzip"
+
+try:
+    mc._decompress_gzip_bounded(payload[:-4], max_bytes=64, max_members=2)
+except gzip.BadGzipFile:
+    pass
+else:
+    raise AssertionError("_decompress_gzip_bounded accepted truncated gzip")
+
+oversized = gzip.compress(b"A" * 200)
+try:
+    mc._decompress_gzip_bounded(oversized, max_bytes=64, max_members=2)
+except ValueError as exc:
+    assert "64" in str(exc), f"unexpected byte-cap message: {exc}"
+else:
+    raise AssertionError("_decompress_gzip_bounded ignored max_bytes cap")
+
+multi_member = gzip.compress(b"a") + gzip.compress(b"b") + gzip.compress(b"c")
+assert mc._decompress_gzip_bounded(multi_member, max_bytes=64, max_members=3) == b"abc"
+try:
+    mc._decompress_gzip_bounded(multi_member, max_bytes=64, max_members=2)
+except ValueError as exc:
+    assert "2" in str(exc), f"unexpected member-cap message: {exc}"
+else:
+    raise AssertionError("_decompress_gzip_bounded ignored max_members cap")
+
+# 3. print_catalog rejects NaN and Infinity (allow_nan=False) while accepting finite JSON.
+for bad_val in (float("nan"), float("inf"), float("-inf")):
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf):
+            mc.print_catalog({"schema_version": 6, "bad": bad_val})
+    except ValueError:
+        pass
+    else:
+        raise AssertionError(f"print_catalog accepted non-finite float {bad_val!r}")
+
+ok_buf = io.StringIO()
+with contextlib.redirect_stdout(ok_buf):
+    mc.print_catalog({"schema_version": 6, "models": []})
+assert json.loads(ok_buf.getvalue()) == {"schema_version": 6, "models": []}
+
+# 4. StripApiKeyRedirectHandler refuses HTTPS->HTTP downgrades (closing fp) and
+# strips X-api-key / Authorization cross-origin while preserving them same-origin.
+handler = mc.StripApiKeyRedirectHandler()
+base_headers = {
+    "X-api-key": "aa-secret",
+    "Authorization": "Bearer tok-secret",
+    "User-Agent": "model-compare-test",
+}
+
+# 4a. HTTPS -> HTTP downgrade refused by redirect_request and closes fp on http_error_302.
+req_down = urllib.request.Request("https://api.example.com/v1/data", headers=base_headers)
+try:
+    handler.redirect_request(req_down, None, 302, "Found", {}, "http://api.example.com/v1/data")
+except urllib.error.URLError as exc:
+    assert "non-HTTPS" in str(exc), f"unexpected downgrade message: {exc}"
+else:
+    raise AssertionError("StripApiKeyRedirectHandler allowed HTTPS->HTTP downgrade")
+
+class DummyFP:
+    def __init__(self):
+        self.closed = False
+    def read(self, n=-1):
+        return b""
+    def close(self):
+        self.closed = True
+
+fp = DummyFP()
+try:
+    handler.http_error_302(
+        req_down, fp, 302, "Found", {"location": "http://api.example.com/v1/data"}
+    )
+except urllib.error.URLError:
+    pass
+else:
+    raise AssertionError("http_error_302 allowed HTTPS->HTTP downgrade")
+assert fp.closed is True, "http_error_302 did not close fp on refusal"
+
+# 4b. Cross-host HTTPS redirect strips both X-api-key and Authorization.
+req_cross_host = urllib.request.Request("https://api.example.com/v1/data", headers=base_headers)
+redirected_cross = handler.redirect_request(
+    req_cross_host, None, 302, "Found", {}, "https://other.example.net/v1/data"
+)
+assert redirected_cross is not None
+assert redirected_cross.get_header("X-api-key") is None
+assert redirected_cross.get_header("Authorization") is None
+assert redirected_cross.get_header("User-agent") == "model-compare-test"
+
+# 4c. Cross-port HTTPS redirect also strips both credentials.
+req_cross_port = urllib.request.Request("https://api.example.com/v1/data", headers=base_headers)
+redirected_port = handler.redirect_request(
+    req_cross_port, None, 302, "Found", {}, "https://api.example.com:8443/v1/data"
+)
+assert redirected_port is not None
+assert redirected_port.get_header("X-api-key") is None
+assert redirected_port.get_header("Authorization") is None
+
+# 4d. Same-origin HTTPS redirect (including explicit :443) preserves credentials.
+for same_url in (
+    "https://api.example.com/v2/data",
+    "https://api.example.com:443/v2/data",
+):
+    req_same = urllib.request.Request("https://api.example.com/v1/data", headers=base_headers)
+    redirected_same = handler.redirect_request(req_same, None, 302, "Found", {}, same_url)
+    assert redirected_same is not None
+    assert redirected_same.get_header("X-api-key") == "aa-secret", f"dropped X-api-key for {same_url}"
+    assert redirected_same.get_header("Authorization") == "Bearer tok-secret", f"dropped Authorization for {same_url}"
+
+print(json.dumps({"ok": True}))
+`
+
+test("offline v0.7.13 security guards enforce HTTPS-only URLs/redirects, bounded gzip, strict JSON, and cross-origin credential stripping", async () => {
+  const { code, stdout, stderr } = await runPythonOffline(OFFLINE_SECURITY_GUARDS_PY)
+  expect(code, stderr).toBe(0)
+  expect(JSON.parse(stdout)).toEqual({ ok: true })
 })

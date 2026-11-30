@@ -167,7 +167,9 @@ print(json.dumps(violations))
 
 function auditProcessBoundaries(source: string): Promise<string[]> {
   return new Promise((resolve, reject) => {
-    const child = spawn("python3", ["-B", "-c", PROCESS_BOUNDARY_AUDIT_PY], { env: scriptEnv() })
+    const child = spawn("python3", ["-I", "-B", "-c", PROCESS_BOUNDARY_AUDIT_PY], {
+      env: scriptEnv(),
+    })
     let stdout = ""
     let stderr = ""
     child.stdout?.on("data", (chunk: Buffer) => {
@@ -348,24 +350,120 @@ describe("dynamicImportSites", () => {
     expect(dynamicImportSites("getattr(obj, '__imp' + 'ort__')").length).toBeGreaterThan(0)
     expect(dynamicImportSites("g = getattr\ng(obj, 'foo')").length).toBeGreaterThan(0)
     expect(dynamicImportSites("globals()['__builtins__']").length).toBeGreaterThan(0)
-    // The vendored 0.7.13 proxy wrapper's only non-literal getattr is accepted:
+    // The vendored 0.7.13 proxy wrapper's exact class-method shape is accepted:
     expect(
       dynamicImportSites(
-        "class W:\n    def __getattr__(self, name):\n        return getattr(self._inner, name)\n",
+        "class W:\n    def __getattr__(self, name: str):\n        return getattr(self._inner, name)\n",
       ),
     ).toEqual([])
-    // Any other non-literal name, or a dangerous target, still fails:
+    // Top-level __getattr__, nested def/lambda/async, reassigned/shadowed name,
+    // non-self target, 3-arg getattr, extra/default/decorated params, and direct
+    // __getattr__/__getattribute__ calls all fail (BUG-02):
     expect(
       dynamicImportSites(
-        "def __getattr__(self, name):\n    return getattr(self._inner, other)\n",
+        "def __getattr__(obj, name):\n    return getattr(obj, name)\n",
       ).length,
     ).toBeGreaterThan(0)
+    expect(
+      dynamicImportSites(
+        "def __getattr__(self, name):\n    return getattr(self._inner, name)\n",
+      ).length,
+    ).toBeGreaterThan(0)
+    expect(
+      dynamicImportSites(
+        "class W:\n    def __getattr__(self, name):\n        def inner():\n            return getattr(self._inner, name)\n        return inner()\n",
+      ).length,
+    ).toBeGreaterThan(0)
+    expect(
+      dynamicImportSites(
+        "def outer():\n    def __getattr__(self, name):\n        return getattr(self._inner, name)\n",
+      ).length,
+    ).toBeGreaterThan(0)
+    expect(
+      dynamicImportSites(
+        "class W:\n    async def __getattr__(self, name):\n        return getattr(self._inner, name)\n",
+      ).length,
+    ).toBeGreaterThan(0)
+    expect(
+      dynamicImportSites(
+        "class W:\n    @staticmethod\n    def __getattr__(self, name):\n        return getattr(self._inner, name)\n",
+      ).length,
+    ).toBeGreaterThan(0)
+    expect(
+      dynamicImportSites(
+        "class W:\n    def __getattr__(self, name='__globals__'):\n        return getattr(self._inner, name)\n",
+      ).length,
+    ).toBeGreaterThan(0)
+    expect(
+      dynamicImportSites(
+        "class W:\n    def __getattr__(self, name, *extra):\n        return getattr(self._inner, name)\n",
+      ).length,
+    ).toBeGreaterThan(0)
+    expect(
+      dynamicImportSites(
+        "class W:\n    def __getattr__(self, name, /):\n        return getattr(self._inner, name)\n",
+      ).length,
+    ).toBeGreaterThan(0)
+    expect(
+      dynamicImportSites(
+        "class W:\n    def __getattr__(self, *, name):\n        return getattr(self._inner, name)\n",
+      ).length,
+    ).toBeGreaterThan(0)
+    expect(
+      dynamicImportSites(
+        "class W:\n    def __getattr__(self, name, **kw):\n        return getattr(self._inner, name)\n",
+      ).length,
+    ).toBeGreaterThan(0)
+    expect(
+      dynamicImportSites(
+        "class W:\n    def __getattr__(self, name):\n        name = '__gl' + 'obals__'\n        return getattr(self._inner, name)\n",
+      ).length,
+    ).toBeGreaterThan(0)
+    expect(
+      dynamicImportSites(
+        "class W:\n    def __getattr__(self, name):\n        return [getattr(self._inner, name) for name in ('__gl' + 'obals__',)][0]\n",
+      ).length,
+    ).toBeGreaterThan(0)
+    expect(
+      dynamicImportSites(
+        "class W:\n    def __getattr__(self, name):\n        return getattr(f, name)\n",
+      ).length,
+    ).toBeGreaterThan(0)
+    expect(
+      dynamicImportSites(
+        "class W:\n    def __getattr__(self, name):\n        return getattr(other._inner, name)\n",
+      ).length,
+    ).toBeGreaterThan(0)
+    expect(
+      dynamicImportSites(
+        "class W:\n    def __getattr__(self, name):\n        return getattr(self._inner, name, None)\n",
+      ).length,
+    ).toBeGreaterThan(0)
+    expect(
+      dynamicImportSites(
+        "class W:\n    def __getattr__(self, name):\n        return getattr(self._inner, other)\n",
+      ).length,
+    ).toBeGreaterThan(0)
+    expect(
+      dynamicImportSites(
+        "class W:\n    def __getattr__(self, name):\n        return getattr(self.__dict__, name)\n",
+      ).length,
+    ).toBeGreaterThan(0)
+    expect(
+      dynamicImportSites('W(f).__getattr__("__gl" + "obals__")').length,
+    ).toBeGreaterThan(0)
+    expect(
+      dynamicImportSites('object.__getattribute__(f, "__gl" + "obals__")').length,
+    ).toBeGreaterThan(0)
+    expect(
+      dynamicImportSites('getattr(w, "__getattr__")\ngetattr(object, "__getattribute__")').length,
+    ).toBeGreaterThanOrEqual(2)
     expect(
       dynamicImportSites("def f(name):\n    return getattr(obj, name)\n").length,
     ).toBeGreaterThan(0)
     expect(
       dynamicImportSites(
-        "def __getattr__(self, name):\n    return getattr(__builtins__, name)\n",
+        "class W:\n    def __getattr__(self, name):\n        return getattr(__builtins__, name)\n",
       ).length,
     ).toBeGreaterThan(0)
     // Regression assertions for second-pass AST bypasses (#3):

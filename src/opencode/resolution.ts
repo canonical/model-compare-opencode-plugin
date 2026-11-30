@@ -18,7 +18,7 @@ export type PickPlan = {
   enabled: Record<Priority, boolean>
   // The pin state after this pass (a pass without a catalog never changes it).
   pins: Partial<Record<Priority, Pin>>
-  // Pin records to persist: only produced when a fresh catalog is available.
+  // Pin records to persist: only produced when a fresh catalog adopts or re-adopts a pin.
   writes: Array<{ key: string; pin: Pin }>
   notices: string[]
 }
@@ -58,7 +58,7 @@ export function planPicks(input: {
         ? { id: null, fromFallback: false }
         : { id: resolved.targetId, fromFallback: resolved.source === "fallback" }
     plan.enabled[p] = resolved.targetId !== null
-    if (doc !== null && resolved.pin !== null) {
+    if (doc !== null && resolved.persist && resolved.pin !== null) {
       // The effective-weights hash keys the record (§7.2).
       const key = pinKey(p, effectiveWeights(doc, p, config.weights[p]).weights)
       plan.writes.push({ key, pin: resolved.pin })

@@ -10,7 +10,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest"
 import { validateCatalog } from "../../src/core/catalog"
 import { effectiveWeights } from "../../src/core/rank"
 import { pinKey, type Pin } from "../../src/core/pins"
-import type { Catalog, Priority, Sourced } from "../../src/core/types"
+import { DEFAULT_WEIGHTS, type Catalog, type Priority, type Sourced } from "../../src/core/types"
 import {
   docCacheKey,
   localIdentity,
@@ -3078,11 +3078,11 @@ describe("tick deadline and unload consistency (H4)", () => {
 })
 
 describe("tick reads pin buckets from storage (M1)", () => {
-  function twoModelDoc(weights: Record<string, Record<string, number>>): Catalog {
+  function twoModelDoc(weights?: Record<string, Record<string, number>>): Catalog {
     const res = validateCatalog({
       schema_version: 6,
       generated_at: "2026-10-09T00:00:00+00:00",
-      parameters: { weights },
+      ...(weights !== undefined ? { parameters: { weights } } : {}),
       models: [
         {
           id: "acme/leader",
@@ -3275,7 +3275,7 @@ describe("tick reads pin buckets from storage (M1)", () => {
     cleanup()
   })
 
-  test("weighted cached doc -> empty weightless catalog preserves last-known-good pins (§9)", async () => {
+  test("weighted cached doc -> empty weightless catalog preserves last-known-good pins (§9) with zero pin/doc writes", async () => {
     const blindDoc = twoModelDoc(BLIND_WEIGHTS)
     const emptyValidated = validateCatalog({
       schema_version: 6,
@@ -3309,6 +3309,7 @@ describe("tick reads pin buckets from storage (M1)", () => {
       id: "acme/leader",
       since: pinSince,
     })
+    harness.raw.storage.set.mockClear()
 
     let state!: WireState
     const cleanup = await wire(harness.ctx, {
@@ -3328,7 +3329,7 @@ describe("tick reads pin buckets from storage (M1)", () => {
     })
     await drain()
 
-    // Empty catalog carries no parameters.weights -> last-known-good pins survive for
+    // Empty catalog carries no usable models -> last-known-good pins survive for
     // balanced and price while quality stays disabled.
     expect(state.picks.balanced).toEqual({ id: "acme/incumbent", fromFallback: false })
     expect(state.enabled.balanced).toBe(true)
@@ -3336,6 +3337,264 @@ describe("tick reads pin buckets from storage (M1)", () => {
     expect(state.enabled.price).toBe(true)
     expect(state.picks.quality).toEqual({ id: null, fromFallback: false })
     expect(state.enabled.quality).toBe(false)
+
+    // Zero storage writes during the empty-doc tick, no DEFAULT_WEIGHTS pin bucket
+    // poisoned, and state.sourced remains the last usable non-empty catalog.
+    expect(harness.raw.storage.set).not.toHaveBeenCalled()
+    for (const p of PRIORITIES) {
+      expect(harness.storageMap.has(pinKey(p, DEFAULT_WEIGHTS[p]))).toBe(false)
+    }
+    expect(state.sourced?.doc).toEqual(blindDoc)
+    expect(harness.storageMap.get(docCacheKey(localIdentity(null)))).toEqual({
+      v: 2,
+      source: localIdentity(null),
+      doc: blindDoc,
+      acquiredAt: NOW - 1000,
+    })
+    cleanup()
+  })
+
+  test("blind -> empty -> full: empty tick does not poison DEFAULT/full bucket; full-quality tick adopts full leader", async () => {
+    const blindDoc = twoModelDoc(BLIND_WEIGHTS)
+    const emptyValidated = validateCatalog({
+      schema_version: 6,
+      generated_at: "2026-10-10T00:00:00+00:00",
+      models: [],
+    })
+    if (!emptyValidated.ok) throw new Error(emptyValidated.reason)
+    const emptyDoc = emptyValidated.catalog
+    const fullDoc = twoModelDoc(DEFAULT_WEIGHTS)
+
+    const harness = makeCtx()
+    harness.raw.model.list.mockReturnValue({
+      location: {},
+      data: [
+        { providerID: "openrouter", id: "acme/leader", enabled: true },
+        { providerID: "openrouter", id: "acme/incumbent", enabled: true },
+      ],
+    })
+    await writeCachedDoc(harness.ctx.storage, localIdentity(null), {
+      doc: blindDoc,
+      acquiredAt: NOW - 1000,
+    })
+    const blindSince = NOW - 86_400_000
+    await seedPin(harness.ctx.storage, blindDoc, "balanced", {
+      v: 1,
+      id: "acme/incumbent",
+      since: blindSince,
+    })
+
+    const timers = fakeTimers()
+    let tickNum = 0
+    const acquire = vi.fn<() => Promise<Acquired>>(async () => {
+      tickNum += 1
+      return {
+        sourced: { doc: tickNum === 1 ? emptyDoc : fullDoc, acquiredAt: NOW + tickNum },
+        source: "local",
+        identity: localIdentity(null),
+        fromCache: false,
+        warnings: [],
+      }
+    })
+
+    let state!: WireState
+    const cleanup = await wire(harness.ctx, {
+      ...deps(acquire, timers),
+      onState: (s) => {
+        state = s
+      },
+    })
+    await drain()
+
+    // After tick 1 (empty): blind pin survives in memory, DEFAULT bucket untouched.
+    expect(state.picks.balanced).toEqual({ id: "acme/incumbent", fromFallback: false })
+    expect(harness.storageMap.has(pinKey("balanced", DEFAULT_WEIGHTS.balanced))).toBe(false)
+
+    // Tick 2 (full): leader leads incumbent by 0.01 < minLead (0.03), so if tick 1
+    // had poisoned DEFAULT/full bucket with acme/incumbent, incumbent would block leader.
+    await timers.fns[0]()
+    expect(state.picks.balanced).toEqual({ id: "acme/leader", fromFallback: false })
+    expect(harness.storageMap.get(pinKey("balanced", DEFAULT_WEIGHTS.balanced))).toEqual({
+      v: 1,
+      id: "acme/leader",
+      since: NOW,
+    })
+    // Original blind pin remains intact in its own bucket.
+    expect(harness.storageMap.get(pinKeyFor(blindDoc, "balanced"))).toEqual({
+      v: 1,
+      id: "acme/incumbent",
+      since: blindSince,
+    })
+    cleanup()
+  })
+
+  test("blind -> non-empty weightless catalog does not carry blind pin; adopts weightless leader under DEFAULT bucket", async () => {
+    const blindDoc = twoModelDoc(BLIND_WEIGHTS)
+    const weightlessDoc = twoModelDoc(undefined) // non-empty, parameters.weights omitted
+
+    const harness = makeCtx()
+    harness.raw.model.list.mockReturnValue({
+      location: {},
+      data: [
+        { providerID: "openrouter", id: "acme/leader", enabled: true },
+        { providerID: "openrouter", id: "acme/incumbent", enabled: true },
+      ],
+    })
+    await writeCachedDoc(harness.ctx.storage, localIdentity(null), {
+      doc: blindDoc,
+      acquiredAt: NOW - 1000,
+    })
+    const blindSince = NOW - 86_400_000
+    await seedPin(harness.ctx.storage, blindDoc, "balanced", {
+      v: 1,
+      id: "acme/incumbent",
+      since: blindSince,
+    })
+
+    let state!: WireState
+    const cleanup = await wire(harness.ctx, {
+      ...deps(
+        vi.fn<() => Promise<Acquired>>(async () => ({
+          sourced: { doc: weightlessDoc, acquiredAt: NOW },
+          source: "local",
+          identity: localIdentity(null),
+          fromCache: false,
+          warnings: [],
+        })),
+        fakeTimers(),
+      ),
+      onState: (s) => {
+        state = s
+      },
+    })
+    await drain()
+
+    // Non-empty weightless catalog ranks under DEFAULT_WEIGHTS and must NOT inherit
+    // acme/incumbent from the blind bucket (even though leader leads by 0.01 < minLead).
+    expect(state.picks.balanced).toEqual({ id: "acme/leader", fromFallback: false })
+    expect(harness.storageMap.get(pinKey("balanced", DEFAULT_WEIGHTS.balanced))).toEqual({
+      v: 1,
+      id: "acme/leader",
+      since: NOW,
+    })
+    expect(harness.storageMap.get(pinKeyFor(blindDoc, "balanced"))).toEqual({
+      v: 1,
+      id: "acme/incumbent",
+      since: blindSince,
+    })
+    cleanup()
+  })
+
+  test("stale DEFAULT-bucket pin + active blind pin + empty doc: active blind pin stays enabled and stale pin is not read or used", async () => {
+    const blindDoc = twoModelDoc(BLIND_WEIGHTS)
+    const emptyValidated = validateCatalog({
+      schema_version: 6,
+      generated_at: "2026-10-10T00:00:00+00:00",
+      models: [],
+    })
+    if (!emptyValidated.ok) throw new Error(emptyValidated.reason)
+    const emptyDoc = emptyValidated.catalog
+
+    const harness = makeCtx()
+    harness.raw.model.list.mockReturnValue({
+      location: {},
+      data: [
+        { providerID: "openrouter", id: "acme/leader", enabled: true },
+        { providerID: "openrouter", id: "acme/incumbent", enabled: true },
+      ],
+    })
+    await writeCachedDoc(harness.ctx.storage, localIdentity(null), {
+      doc: blindDoc,
+      acquiredAt: NOW - 1000,
+    })
+    const blindSince = NOW - 86_400_000
+    await seedPin(harness.ctx.storage, blindDoc, "balanced", {
+      v: 1,
+      id: "acme/incumbent",
+      since: blindSince,
+    })
+    await seedPin(harness.ctx.storage, blindDoc, "price", {
+      v: 1,
+      id: "acme/leader",
+      since: blindSince,
+    })
+    // Pre-existing stale pins sitting in the DEFAULT_WEIGHTS bucket: one unrunnable
+    // (would disable balanced if read) and one different runnable model (would revert price).
+    const defaultBalancedKey = pinKey("balanced", DEFAULT_WEIGHTS.balanced)
+    const defaultPriceKey = pinKey("price", DEFAULT_WEIGHTS.price)
+    const staleSince = NOW - 5 * 86_400_000
+    await harness.ctx.storage.set(defaultBalancedKey, {
+      v: 1,
+      id: "gone/stale",
+      since: staleSince,
+    })
+    await harness.ctx.storage.set(defaultPriceKey, {
+      v: 1,
+      id: "acme/incumbent",
+      since: staleSince,
+    })
+    harness.raw.storage.get.mockClear()
+    harness.raw.storage.set.mockClear()
+
+    let state!: WireState
+    const cleanup = await wire(harness.ctx, {
+      ...deps(
+        vi.fn<() => Promise<Acquired>>(async () => ({
+          sourced: { doc: emptyDoc, acquiredAt: NOW },
+          source: "local",
+          identity: localIdentity(null),
+          fromCache: false,
+          warnings: [],
+        })),
+        fakeTimers(),
+      ),
+      onState: (s) => {
+        state = s
+      },
+    })
+    await drain()
+
+    // Active blind pins survive untouched; stale DEFAULT-bucket keys are never read or written.
+    expect(state.picks.balanced).toEqual({ id: "acme/incumbent", fromFallback: false })
+    expect(state.enabled.balanced).toBe(true)
+    expect(state.picks.price).toEqual({ id: "acme/leader", fromFallback: false })
+    expect(state.enabled.price).toBe(true)
+    const readKeys = harness.raw.storage.get.mock.calls.map((c: unknown[]) => c[0])
+    expect(readKeys).not.toContain(defaultBalancedKey)
+    expect(readKeys).not.toContain(defaultPriceKey)
+    expect(harness.raw.storage.set).not.toHaveBeenCalled()
+    cleanup()
+  })
+
+  test("startup seeding ignores a pre-existing empty cached catalog so state.sourced stays null and stale DEFAULT pins are not loaded", async () => {
+    const emptyValidated = validateCatalog({
+      schema_version: 6,
+      generated_at: "2026-10-10T00:00:00+00:00",
+      models: [],
+    })
+    if (!emptyValidated.ok) throw new Error(emptyValidated.reason)
+    const harness = makeCtx()
+    await writeCachedDoc(harness.ctx.storage, localIdentity(null), {
+      doc: emptyValidated.catalog,
+      acquiredAt: NOW - 1000,
+    })
+    await harness.ctx.storage.set(pinKey("balanced", DEFAULT_WEIGHTS.balanced), {
+      v: 1,
+      id: "acme/alpha",
+      since: NOW - 1000,
+    })
+
+    let state!: WireState
+    const cleanup = await wire(harness.ctx, {
+      ...deps(vi.fn<() => Promise<Acquired>>(() => new Promise(() => {})), fakeTimers()),
+      onState: (s) => {
+        state = s
+      },
+    })
+
+    expect(state.sourced).toBeNull()
+    expect(state.pins).toEqual({})
+    expect(state.enabled.balanced).toBe(false)
     cleanup()
   })
 })
