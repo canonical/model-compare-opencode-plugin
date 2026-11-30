@@ -54,7 +54,9 @@ export async function writeRecord(
 // schema-v5 catalog, whose `quality` is the AA index at the OpenRouter default
 // effort; v2 holds schema v6, where `quality` is the index at the best measured
 // selectable depth. The two semantics must never mix, so a v1 record is a cache
-// miss and is re-fetched (pins are unaffected: they are model-id references).
+// miss and is re-fetched (pins live under effective-weights keys and are
+// reloaded from storage on each refresh tick for the acquired document's weight
+// bucket, so they survive doc-cache era bumps and source switches).
 export const DOC_CACHE_VERSION = 2
 
 export const remoteIdentity = (url: string): string => `remote:${url}`

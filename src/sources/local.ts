@@ -7,6 +7,7 @@
 // with stderr informing it (§9).
 
 import { execFile as execFileCallback } from "node:child_process"
+import { lstat, realpath } from "node:fs/promises"
 import { promisify } from "node:util"
 import { validateCatalog } from "../core/catalog"
 import type { Sourced } from "../core/types"
@@ -81,17 +82,29 @@ function stderrTail(stderr: string | undefined): string {
 // at least 3.10 (design §9). The reason names what failed.
 export async function probePython(
   timeoutMs = PROBE_TIMEOUT_MS,
+  signal?: AbortSignal,
 ): Promise<{ ok: true } | { ok: false; reason: string }> {
+  if (signal?.aborted) {
+    return { ok: false, reason: "python3 probe aborted" }
+  }
   let version: string
   try {
     const { stdout } = await execFile(
       "python3",
-      ["-c", "import sys; print('.'.join(map(str, sys.version_info[:2])))"],
-      { timeout: timeoutMs, maxBuffer: MAX_BUFFER_BYTES },
+      ["-I", "-S", "-c", "import sys; print('.'.join(map(str, sys.version_info[:2])))"],
+      {
+        env: scriptEnv(),
+        timeout: timeoutMs,
+        maxBuffer: MAX_BUFFER_BYTES,
+        ...(signal === undefined ? {} : { signal }),
+      },
     )
     version = stdout.trim()
   } catch (error) {
     const err = error as ExecFileError
+    if (signal?.aborted || err.code === "ABORT_ERR" || err.name === "AbortError") {
+      return { ok: false, reason: "python3 probe aborted" }
+    }
     if (err.code === "ENOENT") {
       return { ok: false, reason: "python3 not found (spawn ENOENT)" }
     }
@@ -128,18 +141,53 @@ export async function probePython(
 export async function runLocalScript(
   scriptPath: string,
   timeoutMs = 60_000,
+  signal?: AbortSignal,
 ): Promise<Sourced & { warnings?: string[] }> {
+  if (signal?.aborted) {
+    throw new Error("local source failed: aborted")
+  }
+  if (
+    typeof scriptPath !== "string" ||
+    scriptPath.trim().length === 0 ||
+    scriptPath.includes("\0") ||
+    scriptPath.startsWith("-")
+  ) {
+    throw new Error("local source failed: invalid scriptPath")
+  }
+
+  let resolvedPath: string
+  try {
+    resolvedPath = await realpath(scriptPath)
+    const info = await lstat(resolvedPath)
+    if (!info.isFile()) {
+      throw new Error("not a regular file")
+    }
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error)
+    throw new Error(`local source failed: invalid scriptPath (${reason})`)
+  }
+  if (resolvedPath.startsWith("-") || resolvedPath.includes("\0")) {
+    throw new Error("local source failed: invalid scriptPath")
+  }
+  if (signal?.aborted) {
+    throw new Error("local source failed: aborted")
+  }
+
   let stdout: string
   try {
-    const result = await execFile("python3", [scriptPath, "--catalog"], {
+    const result = await execFile("python3", ["-I", "-B", resolvedPath, "--catalog"], {
       env: scriptEnv(),
       timeout: timeoutMs,
       maxBuffer: MAX_BUFFER_BYTES,
+      ...(signal === undefined ? {} : { signal }),
     })
     stdout = result.stdout
   } catch (error) {
     const err = error as ExecFileError
     const stderr = stderrTail(err.stderr)
+    if (signal?.aborted || err.code === "ABORT_ERR" || err.name === "AbortError") {
+      throw new Error(`local source failed: aborted${stderr}`)
+    }
     if (err.code === "ENOENT") {
       throw new Error(`local source failed: python3 not found (spawn ENOENT)${stderr}`)
     }

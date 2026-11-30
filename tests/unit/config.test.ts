@@ -71,7 +71,20 @@ describe("parseConfig — per-option validation", () => {
   })
 
   test("a fallback with an empty id, a '#', or a non-string value is treated as unset", () => {
-    for (const bad of ["openrouter/", "openrouter/a#b", 42]) {
+    for (const bad of ["openrouter/", "openrouter/   ", "openrouter/a#b", 42]) {
+      const { config, warnings } = parseConfig({ fallback: bad })
+      expect(config).toEqual(defaults())
+      expect(warnings.length).toBe(1)
+      expect(warnings.join(" ")).toMatch(/fallback/)
+    }
+  })
+
+  test("a fallback naming one of the plugin's own aliases is rejected with a warning", () => {
+    for (const bad of [
+      "openrouter/model-compare/balanced",
+      "openrouter/model-compare/price",
+      "openrouter/model-compare/quality",
+    ]) {
       const { config, warnings } = parseConfig({ fallback: bad })
       expect(config).toEqual(defaults())
       expect(warnings.length).toBe(1)
@@ -180,6 +193,56 @@ describe("parseConfig — per-option validation", () => {
     }
   })
 
+  test("malformed, userinfo, loopback, private, and link-local catalogURLs are rejected (M3)", () => {
+    for (const bad of [
+      "https://",
+      "https://:443/catalog.json",
+      "https://user:pass@example.com/catalog.json",
+      "https://token@example.com/catalog.json",
+      "https://localhost/catalog.json",
+      "https://localhost./catalog.json",
+      "https://foo.localhost/catalog.json",
+      "https://127.0.0.1/catalog.json",
+      "https://127.1/catalog.json",
+      "https://10.0.0.1/catalog.json",
+      "https://172.16.0.1/catalog.json",
+      "https://192.168.1.1/catalog.json",
+      "https://169.254.169.254/latest/meta-data/",
+      "https://[::1]/catalog.json",
+      "https://[fe80::1]/catalog.json",
+      "https://[fd12:3456::1]/catalog.json",
+      "https://[::ffff:127.0.0.1]/catalog.json",
+      "https://[::ffff:169.254.169.254]/latest",
+      "https://[::ffff:0:127.0.0.1]/catalog.json",
+      "https://[::ffff:0:169.254.169.254]/latest",
+      "https://[64:ff9b:1::127.0.0.1]/catalog.json",
+      "https://[64:ff9b:1::1]/catalog.json",
+      "https://[2002:7f00:1::]/catalog.json",
+      "https://[2002:a9fe:a9fe::]/catalog.json",
+      "https://[fec0::1]/catalog.json",
+      "https://[100::1]/catalog.json",
+      "https://localhost.localdomain/catalog.json",
+      "https://sub.localhost.localdomain/catalog.json",
+      "https://ip6-localhost/catalog.json",
+      "https://ip6-loopback/catalog.json",
+    ]) {
+      const { config, warnings } = parseConfig({ catalogURL: bad })
+      expect(config, bad).toEqual(defaults())
+      expect(warnings.length, bad).toBe(1)
+      expect(warnings.join(" "), bad).toMatch(/catalogURL/)
+    }
+
+    // Public IPv6 literals are still accepted.
+    for (const good of [
+      "https://[2606:4700:4700::1111]/catalog.json",
+      "https://[2002:0102:0304::]/catalog.json",
+    ]) {
+      const { config, warnings } = parseConfig({ catalogURL: good })
+      expect(config.catalogURL, good).toBe(good)
+      expect(warnings, good).toEqual([])
+    }
+  })
+
   test("a non-string scriptPath falls back to null with a warning", () => {
     const { config, warnings } = parseConfig({ scriptPath: 42 })
     expect(config).toEqual(defaults())
@@ -192,6 +255,15 @@ describe("parseConfig — per-option validation", () => {
     expect(config.scriptPath).toBeNull()
     expect(warnings.length).toBe(1)
     expect(warnings.join(" ")).toMatch(/scriptPath/)
+  })
+
+  test("scriptPath with leading '-', whitespace-only, or NUL byte falls back to null with a warning", () => {
+    for (const bad of ["-cimport os", "-", "-mhttp.server", "   ", "/tmp/bad\0.py"]) {
+      const { config, warnings } = parseConfig({ scriptPath: bad })
+      expect(config.scriptPath).toBeNull()
+      expect(warnings.length).toBe(1)
+      expect(warnings.join(" ")).toMatch(/scriptPath/)
+    }
   })
 
   test("unknown top-level option keys are ignored silently", () => {

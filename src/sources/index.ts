@@ -23,6 +23,7 @@ const VENDORED_SCRIPT = fileURLToPath(new URL("../../vendor/model_compare.py", i
 // storage is required because the remote path cannot proceed without it.
 export type AcquireDeps = {
   storage: Storage
+  signal?: AbortSignal
   probePython?: typeof probePython
   runLocal?: typeof runLocalScript
   fetchRemote?: typeof fetchRemote
@@ -50,17 +51,23 @@ export async function acquire(cfg: Config, deps: AcquireDeps): Promise<Acquired>
   const probe = deps.probePython ?? probePython
   const runLocal = deps.runLocal ?? runLocalScript
   const doFetch = deps.fetchRemote ?? fetchRemote
+  const signal = deps.signal
 
   const scriptPath = cfg.scriptPath ?? VENDORED_SCRIPT
+  const remoteDeps = signal === undefined ? undefined : { signal }
+
+  if (signal?.aborted) {
+    throw new Error("acquire aborted")
+  }
 
   // Remote mode never probes python or runs the script (§9). fetchRemote's
   // fromCache flag is lifted to the result; sourced itself stays a plain
   // Sourced (§5).
   if (cfg.source === "remote") {
-    const { doc, acquiredAt, fromCache, warnings: remoteWarnings } = await doFetch(
-      cfg.catalogURL,
-      deps.storage,
-    )
+    const { doc, acquiredAt, fromCache, warnings: remoteWarnings } =
+      remoteDeps === undefined
+        ? await doFetch(cfg.catalogURL, deps.storage)
+        : await doFetch(cfg.catalogURL, deps.storage, remoteDeps)
     return {
       sourced: { doc, acquiredAt },
       source: "remote",
@@ -71,7 +78,8 @@ export async function acquire(cfg: Config, deps: AcquireDeps): Promise<Acquired>
   }
 
   if (cfg.source === "local") {
-    const sourced = await runLocal(scriptPath)
+    const sourced =
+      signal === undefined ? await runLocal(scriptPath) : await runLocal(scriptPath, undefined, signal)
     return {
       sourced,
       source: "local",
@@ -84,10 +92,16 @@ export async function acquire(cfg: Config, deps: AcquireDeps): Promise<Acquired>
   // Auto: probe first; a usable python gets one local attempt. Either
   // failure — the probe or the run — degrades to remote with the cause named.
   const warnings: string[] = []
-  const probed = await probe()
+  const probed = signal === undefined ? await probe() : await probe(undefined, signal)
+  if (signal?.aborted) {
+    throw new Error("acquire aborted")
+  }
   if (probed.ok) {
     try {
-      const sourced = await runLocal(scriptPath)
+      const sourced =
+        signal === undefined
+          ? await runLocal(scriptPath)
+          : await runLocal(scriptPath, undefined, signal)
       return {
         sourced,
         source: "local",
@@ -96,17 +110,21 @@ export async function acquire(cfg: Config, deps: AcquireDeps): Promise<Acquired>
         warnings: sourced.warnings ?? [],
       }
     } catch (error) {
+      if (signal?.aborted) throw error
       const cause = asReason(error).replace(LOCAL_PREFIX, "")
       warnings.push(`local source failed (${cause}); using remote catalog`)
     }
   } else {
     warnings.push(`${probed.reason}; using remote catalog`)
   }
+  if (signal?.aborted) {
+    throw new Error("acquire aborted")
+  }
 
-  const { doc, acquiredAt, fromCache, warnings: remoteWarnings } = await doFetch(
-    cfg.catalogURL,
-    deps.storage,
-  )
+  const { doc, acquiredAt, fromCache, warnings: remoteWarnings } =
+    remoteDeps === undefined
+      ? await doFetch(cfg.catalogURL, deps.storage)
+      : await doFetch(cfg.catalogURL, deps.storage, remoteDeps)
   return {
     sourced: { doc, acquiredAt },
     source: "remote",

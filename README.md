@@ -95,14 +95,14 @@ Configure the plugin under `plugins[].options` in `opencode.jsonc`:
 
 | Option | Default | Description |
 |---|---|---|
-| `source` | `"auto"` | `"auto"`, `"local"`, or `"remote"`. `"auto"` runs the vendored Python 3.10+ script when available and falls back to the remote catalog otherwise |
-| `defaultPriority` | `"balanced"` | Priority used by `/use-best` (without arguments) and `alt+u` |
-| `fallback` | unset | `openrouter/<model-id>` (OpenRouter models only, without a `#variant` suffix), checked for runnability on each refresh and used when no ranked pick is available |
+| `source` | `"auto"` | `"auto"`, `"local"`, or `"remote"`. `"auto"` runs the vendored Python 3.10+ script (or `scriptPath` when set) when available and falls back to the remote catalog otherwise |
+| `defaultPriority` | `"balanced"` | Priority used by `/use-best` (without arguments) and `alt+u` (read from plugin `options`, or from the session directory's most-specific config in worktree tabs) |
+| `fallback` | unset | Concrete `openrouter/<model-id>` (OpenRouter models only, not `model-compare/*` aliases or `#variant` suffixes), checked for runnability on each refresh and used when no ranked pick is available |
 | `weights` | from `model-compare` | Partial per-priority overrides (`quality`, `price`, `context`, `age`), merged with `model-compare` defaults and renormalized |
 | `pinDays` | `14` | Days before a pinned pick is re-evaluated from scratch |
 | `minLead` | `0.03` | Score lead (`0`–`1` scale) required to unseat a pinned pick early |
-| `catalogURL` | `https://model-compare.dev/catalog.json` | HTTPS URL for `remote` (and `auto` fallback); point this only at a source you trust |
-| `scriptPath` | vendored copy | Path override for testing a local `model_compare.py` |
+| `catalogURL` | `https://model-compare.dev/catalog.json` | Public HTTPS URL for `remote` (and `auto` fallback; rejects embedded credentials and loopback/private/link-local literal hosts and redirect targets, not DNS-resolved private addresses); point this only at a source you trust |
+| `scriptPath` | vendored copy | Regular-file path override for testing a local `model_compare.py`; **executes local Python code** (`python3 -I -B <path> --catalog`) in both `auto` and `local` modes — point this only at a trusted script |
 
 To avoid constant model churn as prices twitch, each priority pins its chosen model and switches early only if the model disappears, becomes unrunnable, or trails a newcomer by at least `minLead`. Invalid option values log a warning and fall back to their defaults without breaking setup.
 
@@ -156,7 +156,7 @@ npm test       # run hermetic unit + vendored-script conformance tests
 npm run build  # precompile src/tui.tsx -> dist/tui.js
 ```
 
-To test a local checkout manually in `opencode.jsonc`, set `"package": "./src"` (restart OpenCode after editing source files, and prefer `npm run dev` if the npm package is installed globally so duplicate plugin IDs cannot shadow `./src`).
+To test a local checkout manually in `opencode.jsonc`, set `"package": "./src"` (restart OpenCode after editing source files; `defaultPriority` is read directly from plugin `options`, and prefer `npm run dev` if the npm package is installed globally so duplicate plugin IDs cannot shadow `./src`).
 
 Internal architecture, pin storage, the 4 KB pass-through response peek, Solid/OpenTUI precompilation, vendored script upgrades, and staged npm publishing are documented in [DESIGN.md](DESIGN.md).
 

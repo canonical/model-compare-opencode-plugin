@@ -17,8 +17,10 @@ import {
   remoteIdentity,
   writeCachedDoc,
 } from "../../src/opencode/storage"
-import type { Acquired } from "../../src/sources"
-import { wire, type PluginCtx, type WireDeps, type WireState } from "../../src/index"
+import { acquire as realAcquire, type Acquired } from "../../src/sources"
+import { fetchRemote as realFetchRemote } from "../../src/sources/remote"
+import { SESSION_MAP_CAP, wire, type PluginCtx, type WireDeps, type WireState } from "../../src/index"
+import { REGISTRY_RETRY_BASE_MS, createTick, runnableSet } from "../../src/opencode/refresh"
 import { ModelCompare } from "../../src/rpc"
 
 const NOW = Date.now()
@@ -1140,7 +1142,7 @@ describe("steering injection hook", () => {
       headers: {
         "content-type": "application/json",
         "content-length": "123",
-        "content-encoding": "gzip",
+        "content-encoding": "identity",
       },
     })
     const original = event.request as Request
@@ -2839,9 +2841,12 @@ describe("commands", () => {
       effortBasis: "unlabeled",
       effortMayBeIgnored: true,
     })
+    // M2: Google served from steered order tag "google-vertex" / "google-ai-studio" is in-order.
+    expect((incReport as { capture?: { steering?: string } }).capture?.steering).toBe("in-order")
 
     // 5. Responses API per-turn configuration_update override ("low") on an
-    // unlabeled model must not be stamped with effortBasis: "unlabeled".
+    // unlabeled model must not inject conflicting top-level reasoning (M5)
+    // and must not be stamped with effortBasis: "unlabeled".
     const perTurnReq = {
       sessionID: "s4",
       agent: "build",
@@ -2857,6 +2862,10 @@ describe("commands", () => {
       }),
     }
     await harness.hookCallbacks[1](perTurnReq)
+    const perTurnBody = JSON.parse(await (perTurnReq.request as Request).clone().text()) as {
+      reasoning?: unknown
+    }
+    expect(perTurnBody.reasoning).toBeUndefined()
     const perTurnResp = {
       sessionID: "s4",
       agent: "build",
@@ -2877,5 +2886,915 @@ describe("commands", () => {
       quantization: { value: "fp8", relation: "default", default: "fp8" },
       effort: { value: "low", relation: "sub-default", default: "high" },
     })
+  })
+})
+
+describe("self-reference exclusion (H3)", () => {
+  test("runnableSet excludes the plugin's own aliases and corrupt self-referential pins are ignored", async () => {
+    const harness = makeCtx()
+    harness.raw.model.list.mockReturnValue({
+      location: {},
+      data: [
+        { providerID: "openrouter", id: "acme/alpha", enabled: true },
+        { providerID: "openrouter", id: "model-compare/balanced", enabled: true },
+        { providerID: "openrouter", id: "model-compare/price", enabled: true },
+        { providerID: "openrouter", id: "model-compare/quality", enabled: true },
+      ],
+    })
+    const runnable = await runnableSet(harness.ctx)
+    expect(runnable.has("acme/alpha")).toBe(true)
+    expect(runnable.has("model-compare/balanced")).toBe(false)
+    expect(runnable.has("model-compare/price")).toBe(false)
+    expect(runnable.has("model-compare/quality")).toBe(false)
+
+    // A hand-edited stored pin pointing at an alias is rejected at startup.
+    await writeCachedDoc(harness.ctx.storage, localIdentity(null), { doc: DOC, acquiredAt: NOW })
+    await seedPin(harness.ctx.storage, DOC, "balanced", {
+      v: 1,
+      id: "model-compare/balanced",
+      since: NOW,
+    })
+    let state!: WireState
+    const cleanup = await wire(harness.ctx, {
+      ...deps(vi.fn<() => Promise<Acquired>>(() => new Promise(() => {})), fakeTimers()),
+      onState: (s) => {
+        state = s
+      },
+    })
+    expect(state.pins.balanced).toBeUndefined()
+    expect(state.picks.balanced).toEqual({ id: null, fromFallback: false })
+    expect(state.enabled.balanced).toBe(false)
+    cleanup()
+  })
+})
+
+describe("tick deadline and unload consistency (H4)", () => {
+  test("deadline during slow agent.reload keeps state committed to match model.reload and retries agent.reload next tick", async () => {
+    const { ctx, raw, reloads, hookCallbacks } = makeCtx()
+    const timers = fakeTimers()
+    const acquire = vi.fn(async () => acquired())
+    let releaseAgentReload!: () => void
+    let hangAgent = true
+    raw.agent.reload.mockImplementation(() => {
+      if (!hangAgent) {
+        reloads.push("agent")
+        return Promise.resolve()
+      }
+      return new Promise<void>((resolve) => {
+        releaseAgentReload = () => {
+          reloads.push("agent-late")
+          resolve()
+        }
+      })
+    })
+
+    const cleanup = await wire(ctx, { ...deps(acquire, timers), deadlineMs: 120 })
+    await waitUntil(() => releaseAgentReload !== undefined)
+    await new Promise((resolve) => setTimeout(resolve, 200)) // deadline hits while agent.reload hangs
+
+    // model.reload already updated OpenCode's live registry, so state.picks/enabled
+    // committed immediately — the guard allows requests instead of staying stale 30 min.
+    expect(reloads).toEqual(["provider", "model"])
+    await expect(
+      hookCallbacks[0]({
+        sessionID: "s1",
+        agent: "mc-quality",
+        model: { providerID: "openrouter", id: "model-compare/quality" },
+        kind: "primary",
+        request: {},
+      }),
+    ).resolves.toBeUndefined()
+
+    // Even if the late agent.reload resolves, the next tick still retries the reload chain
+    // because the previous run was abandoned before agent.reload completed.
+    releaseAgentReload()
+    await drain()
+    hangAgent = false
+    await timers.fns[0]()
+    expect(reloads).toEqual(["provider", "model", "agent-late", "provider", "model", "agent"])
+    cleanup()
+  })
+
+  test("deadline during slow provider.reload stops before model.reload and agent.reload", async () => {
+    const { ctx, raw, reloads } = makeCtx()
+    const timers = fakeTimers()
+    const acquire = vi.fn(async () => acquired())
+    let releaseProvider!: () => void
+    raw.provider.reload.mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          releaseProvider = () => {
+            reloads.push("provider")
+            resolve()
+          }
+        }),
+    )
+
+    const cleanup = await wire(ctx, { ...deps(acquire, timers), deadlineMs: 80 })
+    await waitUntil(() => releaseProvider !== undefined)
+    await new Promise((resolve) => setTimeout(resolve, 150)) // deadline fires
+    releaseProvider()
+    await new Promise((resolve) => setTimeout(resolve, 20))
+
+    // Stopped immediately after provider.reload: neither model.reload nor agent.reload ran.
+    expect(reloads).toEqual(["provider"])
+    cleanup()
+  })
+
+  test("unload mid-tick cancels the deadline, blocks further writes/reloads, and suppresses deadline errors", async () => {
+    const { ctx, raw, storageMap, reloads } = makeCtx()
+    const timers = fakeTimers()
+    let releaseAcquire!: (val: Acquired) => void
+    const acquire = vi.fn(
+      () =>
+        new Promise<Acquired>((resolve) => {
+          releaseAcquire = resolve
+        }),
+    )
+
+    const cleanup = await wire(ctx, { ...deps(acquire, timers), deadlineMs: 60 })
+    const savedTick = timers.fns[0]
+    await waitUntil(() => releaseAcquire !== undefined)
+    cleanup() // unload while acquire is still in-flight
+
+    // Wait past the deadline: unload cleared the timer, so no deadline error is logged.
+    await new Promise((resolve) => setTimeout(resolve, 120))
+    expect(errorSpy).not.toHaveBeenCalled()
+
+    // Late resolution after unload must not write storage or trigger reloads.
+    releaseAcquire(acquired())
+    await drain()
+    expect(storageMap.size).toBe(0)
+    expect(reloads).toEqual([])
+
+    // Any subsequent tick call after unload is a no-op.
+    await savedTick()
+    expect(acquire).toHaveBeenCalledTimes(1)
+  })
+
+  test("unload during real remote acquire/fetchRemote aborts fetch and writes zero storage records (#4)", async () => {
+    const { ctx, raw: rawCtx, storageMap } = makeCtx()
+    rawCtx.options = { source: "remote", catalogURL: "https://models.example.com/catalog.json" }
+    const timers = fakeTimers()
+
+    let seenSignal: AbortSignal | undefined
+    let resolveFetch!: (res: Response) => void
+    const deferredFetch: typeof fetch = (_input, init) => {
+      seenSignal = init?.signal ?? undefined
+      return new Promise((resolve) => {
+        resolveFetch = resolve
+      })
+    }
+
+    const cleanup = await wire(ctx, {
+      acquire: (cfg, acqDeps) =>
+        realAcquire(cfg, {
+          ...acqDeps,
+          fetchRemote: (url, storage, remoteDeps) =>
+            realFetchRemote(url, storage, {
+              ...remoteDeps,
+              fetch: deferredFetch,
+              now: () => NOW,
+            }),
+        }),
+      setInterval: timers.setInterval,
+      now: () => NOW,
+    })
+
+    await waitUntil(() => seenSignal !== undefined)
+    expect(seenSignal?.aborted).toBe(false)
+
+    // Unload mid-fetch: the fetch AbortSignal flips immediately.
+    cleanup()
+    expect(seenSignal?.aborted).toBe(true)
+
+    // Even if a non-cooperative fetch stub still resolves 200 OK after unload,
+    // neither fetchRemote nor the tick writes to ctx.storage.
+    resolveFetch(new Response(JSON.stringify(raw), { status: 200 }))
+    await drain()
+    expect(rawCtx.storage.set).not.toHaveBeenCalled()
+    expect(storageMap.size).toBe(0)
+  })
+})
+
+describe("tick reads pin buckets from storage (M1)", () => {
+  function twoModelDoc(weights: Record<string, Record<string, number>>): Catalog {
+    const res = validateCatalog({
+      schema_version: 6,
+      generated_at: "2026-10-09T00:00:00+00:00",
+      parameters: { weights },
+      models: [
+        {
+          id: "acme/leader",
+          name: "Acme Leader",
+          pricing: { blended_per_1m: 0.5 },
+          context: 128000,
+          scores: {
+            quality: 0.9,
+            price: 0.89,
+            context: 0.9,
+            age: 0.9,
+            overall: { balanced: 0.9, price: 0.89, quality: 0.9 },
+          },
+        },
+        {
+          id: "acme/incumbent",
+          name: "Acme Incumbent",
+          pricing: { blended_per_1m: 0.5 },
+          context: 128000,
+          scores: {
+            quality: 0.89,
+            price: 0.9,
+            context: 0.89,
+            age: 0.89,
+            overall: { balanced: 0.89, price: 0.9, quality: 0.89 },
+          },
+        },
+      ],
+    })
+    if (!res.ok) throw new Error(res.reason)
+    return res.catalog
+  }
+
+  const FULL_WEIGHTS = {
+    balanced: { quality: 0.4, price: 0.4, context: 0.1, age: 0.1 },
+    price: { quality: 0.2, price: 0.6, context: 0.1, age: 0.1 },
+    quality: { quality: 0.7, price: 0.1, context: 0.1, age: 0.1 },
+  }
+  const BLIND_WEIGHTS = {
+    balanced: { price: 0.67, context: 0.165, age: 0.165 },
+    price: { price: 0.75, context: 0.125, age: 0.125 },
+    quality: { price: 0.67, context: 0.165, age: 0.165 },
+  }
+
+  test("v1->v2 doc-cache miss preserves stored pins on the first tick", async () => {
+    const fullDoc = twoModelDoc(FULL_WEIGHTS)
+    const harness = makeCtx()
+    harness.raw.model.list.mockReturnValue({
+      location: {},
+      data: [
+        { providerID: "openrouter", id: "acme/leader", enabled: true },
+        { providerID: "openrouter", id: "acme/incumbent", enabled: true },
+      ],
+    })
+    // Stale v1 doc-cache record → startup misses cache, state.pins starts empty.
+    await harness.ctx.storage.set(docCacheKey(localIdentity(null)), {
+      v: 1,
+      source: localIdentity(null),
+      doc: fullDoc,
+      acquiredAt: NOW - 1000,
+    })
+    const oldSince = NOW - 86_400_000
+    await seedPin(harness.ctx.storage, fullDoc, "balanced", {
+      v: 1,
+      id: "acme/incumbent",
+      since: oldSince,
+    })
+
+    let state!: WireState
+    const cleanup = await wire(harness.ctx, {
+      ...deps(
+        vi.fn<() => Promise<Acquired>>(async () => ({
+          sourced: { doc: fullDoc, acquiredAt: NOW },
+          source: "local",
+          identity: localIdentity(null),
+          fromCache: false,
+          warnings: [],
+        })),
+        fakeTimers(),
+      ),
+      onState: (s) => {
+        state = s
+      },
+    })
+    await drain()
+
+    // Leader only leads incumbent by 0.01 < minLead (0.03), so the stored pin must survive.
+    expect(state.picks.balanced).toEqual({ id: "acme/incumbent", fromFallback: false })
+    expect(state.pins.balanced).toEqual({ v: 1, id: "acme/incumbent", since: oldSince })
+    cleanup()
+  })
+
+  test("source switch preserves stored pins on the first tick", async () => {
+    const fullDoc = twoModelDoc(FULL_WEIGHTS)
+    const harness = makeCtx()
+    harness.raw.options = { source: "remote", catalogURL: "https://example.com/cat.json" }
+    harness.raw.model.list.mockReturnValue({
+      location: {},
+      data: [
+        { providerID: "openrouter", id: "acme/leader", enabled: true },
+        { providerID: "openrouter", id: "acme/incumbent", enabled: true },
+      ],
+    })
+    // Cached doc exists only under the old local source identity, not remote.
+    await writeCachedDoc(harness.ctx.storage, localIdentity(null), {
+      doc: fullDoc,
+      acquiredAt: NOW - 1000,
+    })
+    const oldSince = NOW - 86_400_000
+    await seedPin(harness.ctx.storage, fullDoc, "balanced", {
+      v: 1,
+      id: "acme/incumbent",
+      since: oldSince,
+    })
+
+    let state!: WireState
+    const cleanup = await wire(harness.ctx, {
+      ...deps(
+        vi.fn<() => Promise<Acquired>>(async () => ({
+          sourced: { doc: fullDoc, acquiredAt: NOW },
+          source: "remote",
+          identity: remoteIdentity("https://example.com/cat.json"),
+          fromCache: false,
+          warnings: [],
+        })),
+        fakeTimers(),
+      ),
+      onState: (s) => {
+        state = s
+      },
+    })
+    await drain()
+
+    expect(state.picks.balanced).toEqual({ id: "acme/incumbent", fromFallback: false })
+    expect(state.pins.balanced).toEqual({ v: 1, id: "acme/incumbent", since: oldSince })
+    cleanup()
+  })
+
+  test("quality-blind -> full-quality tick never seeds from the quality-blind pin bucket", async () => {
+    const blindDoc = twoModelDoc(BLIND_WEIGHTS)
+    const fullDoc = twoModelDoc(FULL_WEIGHTS)
+    const harness = makeCtx()
+    harness.raw.model.list.mockReturnValue({
+      location: {},
+      data: [
+        { providerID: "openrouter", id: "acme/leader", enabled: true },
+        { providerID: "openrouter", id: "acme/incumbent", enabled: true },
+      ],
+    })
+    // Startup caches the quality-blind doc with a pin to acme/incumbent.
+    await writeCachedDoc(harness.ctx.storage, localIdentity(null), {
+      doc: blindDoc,
+      acquiredAt: NOW - 1000,
+    })
+    const blindSince = NOW - 86_400_000
+    const blindKey = pinKey("balanced", effectiveWeights(blindDoc, "balanced").weights)
+    await harness.ctx.storage.set(blindKey, {
+      v: 1,
+      id: "acme/incumbent",
+      since: blindSince,
+    })
+
+    let state!: WireState
+    const cleanup = await wire(harness.ctx, {
+      ...deps(
+        vi.fn<() => Promise<Acquired>>(async () => ({
+          sourced: { doc: fullDoc, acquiredAt: NOW },
+          source: "local",
+          identity: localIdentity(null),
+          fromCache: false,
+          warnings: [],
+        })),
+        fakeTimers(),
+      ),
+      onState: (s) => {
+        state = s
+      },
+    })
+    await drain()
+
+    // Full-quality bucket had no pin of its own: it must adopt acme/leader rather
+    // than carrying acme/incumbent over from the quality-blind bucket (despite lead 0.01 < 0.03).
+    expect(state.picks.balanced).toEqual({ id: "acme/leader", fromFallback: false })
+    // And the quality-blind bucket's stored pin stays untouched.
+    expect(await harness.ctx.storage.get(blindKey)).toEqual({
+      v: 1,
+      id: "acme/incumbent",
+      since: blindSince,
+    })
+    cleanup()
+  })
+
+  test("weighted cached doc -> empty weightless catalog preserves last-known-good pins (§9)", async () => {
+    const blindDoc = twoModelDoc(BLIND_WEIGHTS)
+    const emptyValidated = validateCatalog({
+      schema_version: 6,
+      generated_at: "2026-10-10T00:00:00+00:00",
+      models: [],
+    })
+    if (!emptyValidated.ok) throw new Error(emptyValidated.reason)
+    const emptyDoc = emptyValidated.catalog
+
+    const harness = makeCtx()
+    harness.raw.model.list.mockReturnValue({
+      location: {},
+      data: [
+        { providerID: "openrouter", id: "acme/leader", enabled: true },
+        { providerID: "openrouter", id: "acme/incumbent", enabled: true },
+      ],
+    })
+    // Startup caches the weighted quality-blind doc with balanced & price pins only (quality absent).
+    await writeCachedDoc(harness.ctx.storage, localIdentity(null), {
+      doc: blindDoc,
+      acquiredAt: NOW - 1000,
+    })
+    const pinSince = NOW - 86_400_000
+    await seedPin(harness.ctx.storage, blindDoc, "balanced", {
+      v: 1,
+      id: "acme/incumbent",
+      since: pinSince,
+    })
+    await seedPin(harness.ctx.storage, blindDoc, "price", {
+      v: 1,
+      id: "acme/leader",
+      since: pinSince,
+    })
+
+    let state!: WireState
+    const cleanup = await wire(harness.ctx, {
+      ...deps(
+        vi.fn<() => Promise<Acquired>>(async () => ({
+          sourced: { doc: emptyDoc, acquiredAt: NOW },
+          source: "local",
+          identity: localIdentity(null),
+          fromCache: false,
+          warnings: [],
+        })),
+        fakeTimers(),
+      ),
+      onState: (s) => {
+        state = s
+      },
+    })
+    await drain()
+
+    // Empty catalog carries no parameters.weights -> last-known-good pins survive for
+    // balanced and price while quality stays disabled.
+    expect(state.picks.balanced).toEqual({ id: "acme/incumbent", fromFallback: false })
+    expect(state.enabled.balanced).toBe(true)
+    expect(state.picks.price).toEqual({ id: "acme/leader", fromFallback: false })
+    expect(state.enabled.price).toBe(true)
+    expect(state.picks.quality).toEqual({ id: null, fromFallback: false })
+    expect(state.enabled.quality).toBe(false)
+    cleanup()
+  })
+})
+
+describe("alias body pre-check avoids unnecessary full cloning (M11)", () => {
+  test("unsteered non-reasoning pick with large body skips full clone and uses bounded read", async () => {
+    // DOC has acme/alpha with NO steering and NO qualityEffort/reasoning.
+    const harness = makeCtx()
+    await writeCachedDoc(harness.ctx.storage, localIdentity(null), { doc: DOC, acquiredAt: NOW })
+    await seedPin(harness.ctx.storage, DOC, "balanced", { v: 1, id: "acme/alpha", since: NOW })
+    let state!: WireState
+    const cleanup = await wire(harness.ctx, {
+      ...deps(vi.fn<() => Promise<Acquired>>(() => new Promise(() => {})), fakeTimers()),
+      onState: (s) => {
+        state = s
+      },
+    })
+
+    // Large payload (> 256 KiB) with declared content-length: readBoundedJsonBody
+    // bails before calling clone() at all.
+    const bigPayload = JSON.stringify({ model: "acme/alpha", data: "x".repeat(300 * 1024) })
+    const req = new Request("https://openrouter.ai/api/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "content-length": String(bigPayload.length),
+      },
+      body: bigPayload,
+    })
+    const cloneSpy = vi.spyOn(req, "clone")
+    const event = {
+      sessionID: "s-big",
+      agent: "build",
+      model: { providerID: "openrouter", id: "model-compare/balanced", variant: "high" },
+      kind: "primary",
+      request: req,
+    }
+    await harness.hookCallbacks[1](event)
+
+    expect(cloneSpy).not.toHaveBeenCalled()
+    expect(event.request).toBe(req)
+    expect(state.applied.get(req)).toEqual({ order: null, effort: "high" })
+
+    // Auxiliary call with nothing to inject doesn't even attempt a bounded read.
+    const auxReq = new Request("https://openrouter.ai/api/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "acme/alpha", messages: [] }),
+    })
+    const auxCloneSpy = vi.spyOn(auxReq, "clone")
+    await harness.hookCallbacks[1]({
+      sessionID: "s-big",
+      agent: "title",
+      model: { providerID: "openrouter", id: "model-compare/balanced" },
+      kind: "auxiliary",
+      request: auxReq,
+    })
+    expect(auxCloneSpy).not.toHaveBeenCalled()
+    cleanup()
+  })
+
+  test("compressed alias request (content-encoding) skips full clone even when steering applies", async () => {
+    const steeredRaw = {
+      ...raw,
+      models: [
+        {
+          ...raw.models[0],
+          quality_effort: "high",
+          steering: {
+            model: "acme/alpha",
+            provider: { order: ["novita/fp8"], ignore: ["bad/fp4"], allow_fallbacks: true },
+          },
+        },
+      ],
+    }
+    const parsed = validateCatalog(steeredRaw)
+    if (!parsed.ok) throw new Error(parsed.reason)
+    const harness = makeCtx()
+    await writeCachedDoc(harness.ctx.storage, localIdentity(null), {
+      doc: parsed.catalog,
+      acquiredAt: NOW,
+    })
+    await seedPin(harness.ctx.storage, parsed.catalog, "balanced", {
+      v: 1,
+      id: "acme/alpha",
+      since: NOW,
+    })
+    const cleanup = await wire(
+      harness.ctx,
+      deps(vi.fn<() => Promise<Acquired>>(() => new Promise(() => {})), fakeTimers()),
+    )
+
+    const gzipReq = new Request("https://openrouter.ai/api/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "content-encoding": "gzip",
+      },
+      body: new Uint8Array([0x1f, 0x8b, 0x08, 0x00]),
+    })
+    const cloneSpy = vi.spyOn(gzipReq, "clone")
+    const event = {
+      sessionID: "s-gz",
+      agent: "build",
+      model: { providerID: "openrouter", id: "model-compare/balanced" },
+      kind: "primary",
+      request: gzipReq,
+    }
+    await harness.hookCallbacks[1](event)
+
+    expect(cloneSpy).not.toHaveBeenCalled()
+    expect(event.request).toBe(gzipReq)
+    cleanup()
+  })
+})
+
+describe("registry-disabled alias retry with bounded backoff (M12)", () => {
+  test("retries after bounded backoff and unwedges once the concrete model returns to the editor", async () => {
+    const { ctx, raw, reloads, transformCallbacks } = makeCtx()
+    let editorHasConcrete = false
+    const runTransform = () => {
+      const { editor } = makeEditor(editorHasConcrete ? [concrete("acme/alpha")] : [])
+      for (const cb of transformCallbacks) cb(editor)
+    }
+    raw.model.transform.mockImplementation(async (cb) => {
+      transformCallbacks.push(cb)
+      runTransform()
+      return { dispose: vi.fn(async () => {}) }
+    })
+    raw.model.reload.mockImplementation(async () => {
+      reloads.push("model")
+      runTransform()
+    })
+    await seedDocCache(ctx.storage)
+    for (const p of PRIORITIES) {
+      await seedPin(ctx.storage, DOC, p, { v: 1, id: "acme/alpha", since: NOW })
+    }
+
+    let clock = NOW
+    const timers = fakeTimers()
+    let state!: WireState
+    const cleanup = await wire(ctx, {
+      ...deps(async () => acquired(), timers),
+      now: () => clock,
+      onState: (s) => {
+        state = s
+      },
+    })
+    await drain()
+
+    // Initial miss: alias disabled, kick-off tick does NOT reload-storm.
+    expect(state.registryDisabled.balanced).toBe(true)
+    expect(state.enabled.balanced).toBe(false)
+    expect(reloads).toEqual([])
+
+    // First backoff elapses (30 m): retries once; still missing -> backs off to 1 h (2x).
+    clock += REGISTRY_RETRY_BASE_MS
+    await timers.fns[0]()
+    expect(reloads).toEqual(["provider", "model", "agent"])
+    expect(state.registryDisabled.balanced).toBe(true)
+    expect(state.enabled.balanced).toBe(false)
+
+    // Another 30 m later (only half of the 1 h backoff): no reload yet.
+    clock += REGISTRY_RETRY_BASE_MS
+    await timers.fns[0]()
+    expect(reloads).toEqual(["provider", "model", "agent"])
+
+    // Concrete model recovers in the editor, and the 1 h backoff elapses: retries and unwedges!
+    editorHasConcrete = true
+    clock += REGISTRY_RETRY_BASE_MS
+    await timers.fns[0]()
+    expect(reloads).toEqual(["provider", "model", "agent", "provider", "model", "agent"])
+    expect(state.registryDisabled.balanced).toBe(false)
+    expect(state.enabled.balanced).toBe(true)
+    cleanup()
+  })
+
+  test("arms immediately on first transient editor miss and tolerates acquire latency without skipping an interval (#2a, #2b)", async () => {
+    const { ctx, raw, reloads, transformCallbacks } = makeCtx()
+    let editorHasConcrete = false
+    const runTransform = () => {
+      const { editor } = makeEditor(editorHasConcrete ? [concrete("acme/alpha")] : [])
+      for (const cb of transformCallbacks) cb(editor)
+    }
+    raw.model.transform.mockImplementation(async (cb) => {
+      transformCallbacks.push(cb)
+      return { dispose: vi.fn(async () => {}) }
+    })
+    raw.model.reload.mockImplementation(async () => {
+      reloads.push("model")
+      runTransform()
+    })
+
+    // Cold start: Tick 1 picks acme/alpha while spending 2s in acquire, and hits
+    // a transient editor miss during model.reload (registryDisabled flips true
+    // for the first time during Tick 1's reload).
+    const T0 = NOW
+    let clock = T0
+    const timers = fakeTimers()
+    let state!: WireState
+    const cleanup = await wire(ctx, {
+      ...deps(
+        async () => {
+          clock += 2_000 // simulate 2s acquire latency
+          return acquired()
+        },
+        timers,
+      ),
+      now: () => clock,
+      onState: (s) => {
+        state = s
+      },
+    })
+    await drain()
+
+    expect(reloads).toEqual(["provider", "model", "agent"])
+    expect(state.registryDisabled.balanced).toBe(true)
+    expect(state.enabled.balanced).toBe(false)
+
+    // Tick 2 fires from setInterval at T0 + 30m (strictly less than T0 + 2s + 30m!),
+    // with editor recovered: must retry on Tick 2 (not skip to 60-90m)!
+    editorHasConcrete = true
+    clock = T0 + REGISTRY_RETRY_BASE_MS
+    await timers.fns[0]()
+    expect(reloads).toEqual(["provider", "model", "agent", "provider", "model", "agent"])
+    expect(state.registryDisabled.balanced).toBe(false)
+    expect(state.enabled.balanced).toBe(true)
+    cleanup()
+  })
+
+  test("preserves the becameRunnable edge when a reload fails so the next tick retries immediately (#2c)", async () => {
+    const { ctx, raw: rawCtx, reloads } = makeCtx()
+    const config = {
+      source: "local" as const,
+      defaultPriority: "balanced" as const,
+      fallback: null,
+      weights: {},
+      pinDays: 14,
+      minLead: 0.03,
+      catalogURL: "https://model-compare.dev/catalog.json",
+      scriptPath: null,
+    }
+    const state: WireState = {
+      sourced: null,
+      pins: {},
+      picks: {
+        balanced: { id: null, fromFallback: false },
+        price: { id: null, fromFallback: false },
+        quality: { id: null, fromFallback: false },
+      },
+      enabled: { balanced: false, price: false, quality: false },
+      plan: { picks: {}, enabled: {} },
+      registryDisabled: {},
+      lastReplies: Object.create(null),
+      replySeq: Object.create(null),
+      applied: new WeakMap(),
+      cannotSteerToasted: Object.create(null),
+    }
+
+    let runnable = false
+    rawCtx.model.list.mockImplementation(() => ({
+      location: {},
+      data: runnable ? [{ id: "acme/alpha", providerID: "openrouter", enabled: true }] : [],
+    }))
+    let failProvider = false
+    rawCtx.provider.reload.mockImplementation(async () => {
+      if (failProvider) throw new Error("provider reload transient failure")
+      reloads.push("provider")
+    })
+    rawCtx.model.reload.mockImplementation(async () => {
+      reloads.push("model")
+      for (const p of PRIORITIES) state.registryDisabled[p] = false
+    })
+
+    const tick = createTick(ctx, config, state, {
+      acquire: async () => acquired(),
+      now: () => NOW,
+    })
+
+    // Tick 1: acme/alpha is absent -> !changed, prevRunnable recorded as empty Set{}.
+    await tick()
+    expect(reloads).toEqual([])
+
+    // Now simulate an alias already applied-as-registryDisabled on acme/alpha
+    // (differsFromApplied is FALSE; only the becameRunnable edge can trigger retry).
+    for (const p of PRIORITIES) {
+      state.picks[p] = { id: "acme/alpha", fromFallback: false }
+      state.enabled[p] = false
+      state.registryDisabled[p] = true
+    }
+
+    // Tick 2: acme/alpha becomes runnable (false -> true), triggering a retry,
+    // but provider.reload throws before model.reload runs -> prevRunnable MUST stay empty.
+    runnable = true
+    failProvider = true
+    await tick()
+    expect(reloads).toEqual([])
+    expect(state.registryDisabled.balanced).toBe(true)
+
+    // Tick 3 (same clock NOW, before any backoff elapses): because prevRunnable was
+    // NOT clobbered on Tick 2's failed reload, becameRunnable fires again and unwedges!
+    failProvider = false
+    await tick()
+    expect(reloads).toEqual(["provider", "model", "agent"])
+    expect(state.registryDisabled.balanced).toBe(false)
+    expect(state.enabled.balanced).toBe(true)
+  })
+})
+
+describe("bounded per-session maps and cannotSteer dedupe (L3)", () => {
+  test("cannotSteer flag is set synchronously before async emit, preventing concurrent duplicates, and reverts on rejection", async () => {
+    const harness = makeCtx()
+    harness.raw.options = { fallback: "openrouter/acme/alpha" }
+    let rejectFirst!: (err: Error) => void
+    let emitCalls = 0
+    harness.rpcEmit.mockImplementation(() => {
+      emitCalls++
+      if (emitCalls === 1) {
+        return new Promise((_resolve, reject) => {
+          rejectFirst = reject
+        })
+      }
+      return Promise.resolve()
+    })
+
+    const cleanup = await wire(
+      harness.ctx,
+      deps(vi.fn<() => Promise<Acquired>>(() => new Promise(() => {})), fakeTimers()),
+    )
+    const makeReq = () => ({
+      sessionID: "s-race",
+      agent: "build",
+      model: { providerID: "openrouter", id: "model-compare/balanced" },
+      kind: "primary",
+      request: new Request("https://openrouter.ai/api/v1/chat/completions", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: "acme/alpha", messages: [] }),
+      }),
+    })
+
+    // Fire two concurrent requests while the first emit is still unresolved: only ONE emit.
+    await Promise.all([harness.hookCallbacks[1](makeReq()), harness.hookCallbacks[1](makeReq())])
+    expect(emitCalls).toBe(1)
+
+    // Reject the first emit -> flag reverts so a subsequent request retries.
+    rejectFirst(new Error("rpc temporarily down"))
+    await drain()
+    await harness.hookCallbacks[1](makeReq())
+    expect(emitCalls).toBe(2)
+    cleanup()
+  })
+
+  test("per-session lastReplies and replySeq maps evict oldest entries past SESSION_MAP_CAP", async () => {
+    const harness = makeCtx()
+    let state!: WireState
+    const cleanup = await wire(harness.ctx, {
+      ...deps(vi.fn<() => Promise<Acquired>>(() => new Promise(() => {})), fakeTimers()),
+      onState: (s) => {
+        state = s
+      },
+    })
+
+    const total = SESSION_MAP_CAP + 25
+    for (let i = 0; i < total; i++) {
+      await harness.hookCallbacks[2]({
+        sessionID: `s-${i}`,
+        agent: "build",
+        model: { providerID: "openrouter", id: "acme/alpha" },
+        kind: "primary",
+        request: {},
+        response: new Response(null, { status: 200 }),
+      })
+    }
+
+    expect(Object.keys(state.lastReplies)).toHaveLength(SESSION_MAP_CAP)
+    expect(Object.keys(state.replySeq)).toHaveLength(SESSION_MAP_CAP)
+    expect(state.lastReplies["s-0"]).toBeUndefined()
+    expect(state.lastReplies[`s-${total - 1}`]).toBeDefined()
+    cleanup()
+  })
+})
+
+describe("alias reply concrete-model fallback when servedModel is null (L4)", () => {
+  test("reportFooter resolves the concrete pick model instead of the alias id when response omits model", async () => {
+    const harness = makeCtx()
+    await writeCachedDoc(harness.ctx.storage, localIdentity(null), { doc: DOC, acquiredAt: NOW })
+    await seedPin(harness.ctx.storage, DOC, "balanced", { v: 1, id: "acme/alpha", since: NOW })
+    const cleanup = await wire(
+      harness.ctx,
+      deps(vi.fn<() => Promise<Acquired>>(() => new Promise(() => {})), fakeTimers()),
+    )
+
+    const req = new Request("https://openrouter.ai/api/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "acme/alpha", messages: [] }),
+    })
+    const reqEvent = {
+      sessionID: "s-null-model",
+      agent: "build",
+      model: { providerID: "openrouter", id: "model-compare/balanced", variant: "high" },
+      kind: "primary",
+      request: req,
+    }
+    await harness.hookCallbacks[1](reqEvent)
+
+    const respEvent = {
+      sessionID: "s-null-model",
+      agent: "build",
+      model: { providerID: "openrouter", id: "model-compare/balanced", variant: "high" },
+      kind: "primary",
+      request: reqEvent.request,
+      // Response has no `model` field (servedModel stays null).
+      response: new Response('data: {"id":"g1","provider":"Novita","choices":[]}\n\n', {
+        status: 200,
+      }),
+    }
+    await harness.hookCallbacks[2](respEvent)
+    await (respEvent.response as Response).text()
+
+    const report = (await harness.rpcHandlers.report({ sessionID: "s-null-model" })) as {
+      capture: { model: string; endpoint: string | null; provider: string }
+      endpointInfo: { effort: unknown }
+    }
+    expect(report.capture.model).toBe("acme/alpha")
+    expect(report.capture.endpoint).toBe("Novita")
+    // DOC's acme/alpha has no reasoning block, yet requestedEffort "high" still surfaces!
+    expect(report.endpointInfo.effort).toEqual({
+      value: "high",
+      relation: "unknown",
+      default: null,
+    })
+    cleanup()
+  })
+})
+
+describe("startup fallback resilience on storage.get throw (L6)", () => {
+  test("a transient storage.get throw still resolves options.fallback at startup", async () => {
+    const harness = makeCtx()
+    harness.raw.options = { fallback: "openrouter/acme/alpha" }
+    harness.raw.storage.get.mockRejectedValue(new Error("storage read failed"))
+
+    let state!: WireState
+    const cleanup = await wire(harness.ctx, {
+      ...deps(vi.fn<() => Promise<Acquired>>(() => new Promise(() => {})), fakeTimers()),
+      onState: (s) => {
+        state = s
+      },
+    })
+
+    for (const p of PRIORITIES) {
+      expect(state.picks[p]).toEqual({ id: "acme/alpha", fromFallback: true })
+      expect(state.enabled[p]).toBe(true)
+    }
+    expect(errorSpy).toHaveBeenCalledWith(
+      "[model-compare]",
+      expect.objectContaining({ message: "storage read failed" }),
+    )
+    cleanup()
   })
 })

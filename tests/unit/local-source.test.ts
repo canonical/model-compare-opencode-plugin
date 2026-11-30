@@ -152,6 +152,28 @@ describe("probePython", () => {
       rmSync(dir, { recursive: true, force: true })
     }
   })
+
+  test("invokes python3 with -I -S and the restricted scriptEnv() (L1)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "local-source-probe-flags-"))
+    const logFile = join(dir, "captured.txt")
+    writeFileSync(
+      join(dir, "python3"),
+      `#!/bin/sh\nprintf '%s\\n' "$1|$2|$3|\${MC_UNRELATED_SECRET:-UNSET}" > "${logFile}"\necho 3.12\n`,
+      { mode: 0o755 },
+    )
+    const prevSecret = process.env.MC_UNRELATED_SECRET
+    try {
+      process.env.PATH = `${dir}:${process.env.PATH}`
+      process.env.MC_UNRELATED_SECRET = "should-not-leak"
+      const probe = await probePython()
+      expect(probe).toEqual({ ok: true })
+      expect(readFileSync(logFile, "utf8").trim()).toBe("-I|-S|-c|UNSET")
+    } finally {
+      if (prevSecret === undefined) delete process.env.MC_UNRELATED_SECRET
+      else process.env.MC_UNRELATED_SECRET = prevSecret
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
 })
 
 describe("runLocalScript", () => {
@@ -262,5 +284,66 @@ describe("runLocalScript", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
+  })
+
+  test("rejects interpreter flag injection (-c..., -), empty, and NUL scriptPath before spawning python3", async () => {
+    for (const bad of ["-cimport sys; print(1)", "-", "", "   ", "/tmp/evil\0.py"]) {
+      const started = Date.now()
+      const reason = await rejectionOf(runLocalScript(bad, 5_000))
+      expect(reason).toContain("local source failed")
+      expect(reason).toContain("invalid scriptPath")
+      expect(Date.now() - started).toBeLessThan(1_000)
+    }
+  })
+
+  test("rejects missing files and non-regular files (directories) before spawning python3", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "local-source-nonreg-"))
+    try {
+      const missingReason = await rejectionOf(runLocalScript(join(dir, "does-not-exist.py")))
+      expect(missingReason).toContain("local source failed")
+      expect(missingReason).toContain("invalid scriptPath")
+
+      const dirReason = await rejectionOf(runLocalScript(dir))
+      expect(dirReason).toContain("local source failed")
+      expect(dirReason).toContain("not a regular file")
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test("runs a valid temp script in isolated, bytecode-free mode (-I -B)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "local-source-valid-"))
+    try {
+      const stub = join(dir, "valid.py")
+      writeFileSync(
+        stub,
+        [
+          "import json, sys",
+          "assert sys.flags.isolated == 1, 'expected -I'",
+          "assert sys.flags.dont_write_bytecode == 1, 'expected -B'",
+          "assert '--catalog' in sys.argv[1:]",
+          "json.dump({'schema_version': 6, 'generated_at': '2026-10-09T00:00:00+00:00', 'models': []}, sys.stdout)",
+        ].join("\n") + "\n",
+      )
+      const sourced = await runLocalScript(stub)
+      expect(sourced.doc.models).toEqual([])
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test("propagates AbortSignal to execFile so an aborted local run terminates promptly (#4)", async () => {
+    const controller = new AbortController()
+    const started = Date.now()
+    const run = runLocalScript("tests/fixtures/stub-slow.py", 10_000, controller.signal)
+    setTimeout(() => controller.abort(new Error("unload")), 50)
+    const reason = await rejectionOf(run)
+    expect(reason).toContain("local source failed: aborted")
+    expect(Date.now() - started).toBeLessThan(2_000)
+
+    const preAborted = new AbortController()
+    preAborted.abort()
+    const probe = await probePython(10_000, preAborted.signal)
+    expect(probe).toEqual({ ok: false, reason: "python3 probe aborted" })
   })
 })

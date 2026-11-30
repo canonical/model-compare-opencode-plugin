@@ -130,6 +130,30 @@ describe("effectiveWeights", () => {
     expect(effectiveWeights(catalog, "balanced", {}).applied).toBe(false)
     expect(effectiveWeights(catalog, "balanced").applied).toBe(false)
   })
+
+  test("normalizes unnormalized published weights even without an override (M7)", () => {
+    const catalog = syntheticCatalog([syntheticModel()], {
+      weights: { balanced: { quality: 100, price: 100, context: 0, age: 0 } },
+    })
+    const eff = effectiveWeights(catalog, "balanced")
+    expect(eff.zeroSum).toBe(false)
+    expect(eff.weights).toEqual({ quality: 0.5, price: 0.5, context: 0, age: 0 })
+  })
+
+  test("huge finite overrides (1e308) do not overflow total to Infinity or collapse weights to zero (M7)", () => {
+    const catalog = syntheticCatalog([syntheticModel()])
+    const eff = effectiveWeights(catalog, "balanced", {
+      quality: 1e308,
+      price: 1e308,
+      context: 0,
+      age: 0,
+    })
+    expect(eff.zeroSum).toBe(false)
+    expect(eff.weights.quality).toBeCloseTo(0.5, 10)
+    expect(eff.weights.price).toBeCloseTo(0.5, 10)
+    expect(eff.weights.context).toBe(0)
+    expect(eff.weights.age).toBe(0)
+  })
 })
 
 describe("overallScore", () => {
@@ -211,5 +235,25 @@ describe("rankModels", () => {
     expect(ranked.usedFallbackWeights).toBe(false)
     expect(ranked.ids[0]).toBe(best.id)
     expect(ranked.ids).not.toEqual(catalog.rankings.balanced)
+  })
+
+  test("intersects published rankings against models and drops duplicates (M7)", () => {
+    const catalog = syntheticCatalog(
+      [syntheticModel({ id: "a/one" }), syntheticModel({ id: "a/two" })],
+      { rankings: { balanced: ["ghost/model", "a/two", "a/two", "a/one", "ghost/two"] } },
+    )
+    expect(rankModels(catalog, "balanced").ids).toEqual(["a/two", "a/one"])
+  })
+
+  test("non-finite computed scores sort deterministically after finite scores (M7)", () => {
+    const posInf = syntheticModel({ id: "a/inf", scores: { quality: Number.POSITIVE_INFINITY } })
+    const negInf = syntheticModel({ id: "a/ninf", scores: { quality: Number.NEGATIVE_INFINITY } })
+    const nanModel = syntheticModel({ id: "a/nan", scores: { quality: Number.NaN } })
+    const finiteHigh = syntheticModel({ id: "a/high", scores: { quality: 0.9 } })
+    const finiteLow = syntheticModel({ id: "a/low", scores: { quality: 0.2 } })
+    const catalog = syntheticCatalog([posInf, nanModel, finiteLow, negInf, finiteHigh])
+    const ranked = rankModels(catalog, "balanced", { quality: 1, price: 0, context: 0, age: 0 })
+    // Finite scores lead descending; all non-finite scores fall behind and tie-break by id.
+    expect(ranked.ids).toEqual(["a/high", "a/low", "a/inf", "a/nan", "a/ninf"])
   })
 })

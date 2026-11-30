@@ -4,7 +4,7 @@ import { createHash } from "node:crypto"
 import { readFileSync } from "node:fs"
 import { describe, expect, test } from "vitest"
 import { scriptEnv } from "../../src/sources/local"
-import { dynamicImportSites, importedModules } from "./imports"
+import { auditPythonImports, dynamicImportSites, importedModules } from "./imports"
 test("vendored script matches the pinned tag", () => {
   const meta = JSON.parse(readFileSync("vendor/UPSTREAM.json", "utf8"))
   // Tag-agnostic: the exact version is pinned by the vendor-contract test
@@ -42,6 +42,8 @@ const ALLOWLIST = new Set([
   "urllib.error",
   "urllib.parse",
   "urllib.request",
+  // vendored 0.7.13+ uses zlib for the bounded gzip response reader
+  "zlib",
 ])
 
 const PROCESS_BOUNDARY_AUDIT_PY = `
@@ -188,12 +190,12 @@ function auditProcessBoundaries(source: string): Promise<string[]> {
 
 test("imports stay on the allowlist", () => {
   const src = readFileSync("vendor/model_compare.py", "utf8")
-  const imports = importedModules(src)
+  const { imports, violations } = auditPythonImports(src)
   // Guard against the extractor silently matching nothing.
   expect(imports).toContain("__future__")
   expect(imports).toContain("datetime")
   for (const i of imports) expect(ALLOWLIST.has(i), `unexpected import: ${i}`).toBe(true)
-  expect(dynamicImportSites(src), "dynamic imports bypass the allowlist").toEqual([])
+  expect(violations, "dynamic imports or reflective execution bypass the allowlist").toEqual([])
 })
 
 test("subprocess, shlex, and os process-spawning stay confined to the unreachable CLI pager", async () => {
@@ -290,6 +292,7 @@ describe("importedModules", () => {
       "import sys, json as j",
       "from datetime import datetime, timezone",
       "from __future__ import annotations",
+      "if True:",
       "    import gzip  # indented, function-local",
       "x = 1  # not an import",
     ].join("\n")
@@ -320,12 +323,84 @@ describe("importedModules", () => {
     ].join("\n")
     expect(importedModules(src)).toEqual(["socket", "os", "ctypes", "urllib.parse"])
   })
+
+  test("catches multi-line and backslash-continued import bypasses (M13)", () => {
+    const backslashImport = "import \\\n    socket\n"
+    expect(importedModules(backslashImport)).toEqual(["socket"])
+
+    const multiLineComma = "import os, \\\n    ctypes\n"
+    expect(importedModules(multiLineComma)).toEqual(["os", "ctypes"])
+
+    const multiLineFrom = "from \\\n    ftplib import (\n    FTP,\n)\n"
+    expect(importedModules(multiLineFrom)).toEqual(["ftplib"])
+  })
 })
 
 describe("dynamicImportSites", () => {
-  test("flags __import__ and importlib", () => {
-    expect(dynamicImportSites("m = __import__('subprocess')")).toHaveLength(1)
-    expect(dynamicImportSites("x = importlib.import_module('os')")).toHaveLength(1)
-    expect(dynamicImportSites("print('fine')")).toEqual([])
+  test("flags __import__, importlib, exec, eval, compile, builtins, and reflective getattr bypasses (M13)", () => {
+    expect(dynamicImportSites("m = __import__('subprocess')").length).toBeGreaterThan(0)
+    expect(dynamicImportSites("x = importlib.import_module('os')").length).toBeGreaterThan(0)
+    expect(dynamicImportSites("exec('import socket')").length).toBeGreaterThan(0)
+    expect(dynamicImportSites("eval('__import__(\"socket\")')").length).toBeGreaterThan(0)
+    expect(dynamicImportSites("compile('import socket', '<x>', 'exec')").length).toBeGreaterThan(0)
+    expect(dynamicImportSites("getattr(__builtins__, '__import__')('socket')").length).toBeGreaterThan(0)
+    expect(dynamicImportSites("import builtins\nbuiltins.__import__('socket')").length).toBeGreaterThan(0)
+    expect(dynamicImportSites("getattr(obj, '__imp' + 'ort__')").length).toBeGreaterThan(0)
+    expect(dynamicImportSites("g = getattr\ng(obj, 'foo')").length).toBeGreaterThan(0)
+    expect(dynamicImportSites("globals()['__builtins__']").length).toBeGreaterThan(0)
+    // The vendored 0.7.13 proxy wrapper's only non-literal getattr is accepted:
+    expect(
+      dynamicImportSites(
+        "class W:\n    def __getattr__(self, name):\n        return getattr(self._inner, name)\n",
+      ),
+    ).toEqual([])
+    // Any other non-literal name, or a dangerous target, still fails:
+    expect(
+      dynamicImportSites(
+        "def __getattr__(self, name):\n    return getattr(self._inner, other)\n",
+      ).length,
+    ).toBeGreaterThan(0)
+    expect(
+      dynamicImportSites("def f(name):\n    return getattr(obj, name)\n").length,
+    ).toBeGreaterThan(0)
+    expect(
+      dynamicImportSites(
+        "def __getattr__(self, name):\n    return getattr(__builtins__, name)\n",
+      ).length,
+    ).toBeGreaterThan(0)
+    // Regression assertions for second-pass AST bypasses (#3):
+    expect(
+      dynamicImportSites('g = globals\ng()["__buil"+"tins__"].__dict__["__imp"+"ort__"]("socket")')
+        .length,
+    ).toBeGreaterThan(0)
+    expect(
+      dynamicImportSites('l = locals\nv = vars\nbreakpoint()\n__build_class__').length,
+    ).toBeGreaterThanOrEqual(4)
+    expect(
+      dynamicImportSites(
+        'def f():\n    pass\nf.__globals__["__buil"+"tins__"].__dict__["__imp"+"ort__"]("socket")',
+      ).length,
+    ).toBeGreaterThan(0)
+    expect(
+      dynamicImportSites('import sys\nsys.modules["buil"+"tins"].__dict__["__imp"+"ort__"]("socket")')
+        .length,
+    ).toBeGreaterThan(0)
+    expect(
+      dynamicImportSites('type.__dict__["__sub"+"classes__"](object)').length,
+    ).toBeGreaterThan(0)
+    expect(
+      dynamicImportSites('import sys as s\ngetattr(s, "modules")').length,
+    ).toBeGreaterThan(0)
+    expect(
+      dynamicImportSites('import sys as s\ns.modules["os"]').length,
+    ).toBeGreaterThan(0)
+    expect(
+      dynamicImportSites('from sys import modules').length,
+    ).toBeGreaterThan(0)
+    expect(
+      dynamicImportSites('x.__class__.__bases__[0].__mro__\nf.__code__\nf.__closure__').length,
+    ).toBeGreaterThanOrEqual(5)
+    // Legitimate patterns used in vendor/model_compare.py remain clean:
+    expect(dynamicImportSites("import re, sys\nre.compile('abc')\ngetattr(args, 'flex', False)\nprint(sys.argv)")).toEqual([])
   })
 })

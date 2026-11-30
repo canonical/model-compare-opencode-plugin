@@ -35,7 +35,7 @@ export type EndpointInfo = {
 
 // The vendor's PRECISION_LADDER (model_compare.py): higher is better. Values
 // outside the ladder (including "unknown") never claim a relation.
-const PRECISION_LADDER: Record<string, number> = {
+export const PRECISION_LADDER: Readonly<Record<string, number>> = {
   fp32: 4,
   bf16: 3,
   fp16: 3,
@@ -85,7 +85,11 @@ function quantizationFor(model: ModelEntry, endpoint: string): EndpointAttribute
 
 function effortFor(model: ModelEntry, requested: string | null): EndpointAttribute | null {
   const reasoning = model.reasoning
-  if (reasoning === undefined) return null
+  if (reasoning === undefined) {
+    return requested !== null && requested !== ""
+      ? { value: requested, relation: "unknown", default: null }
+      : null
+  }
   const baseline = reasoning.default_effort
   const value = requested ?? baseline
   if (value === null || value === "") return null

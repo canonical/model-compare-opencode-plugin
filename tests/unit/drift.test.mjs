@@ -5,7 +5,7 @@
 import { createHash } from "node:crypto"
 import { readFileSync } from "node:fs"
 import { describe, expect, test } from "vitest"
-import { checkRankings, checkVendorDrift, upstreamRawURL } from "../../scripts/drift-check.mjs"
+import { checkRankings, checkVendorDrift, fetchBytes, upstreamRawURL } from "../../scripts/drift-check.mjs"
 
 const sha = (b) => createHash("sha256").update(b).digest("hex")
 const SCRIPT = Buffer.from("print('model-compare')\n")
@@ -74,5 +74,22 @@ describe("checkRankings", () => {
     expect(result.ok).toBe(true)
     expect(result.failed).toBe(true)
     expect(result.realDiffs).toBeGreaterThanOrEqual(3)
+  })
+
+  test("fetchBytes enforces manual HTTPS-only redirects and invokedDirectly guards CLI entrypoint (L7)", async () => {
+    const seen = []
+    const fetchImpl = async (url, init) => {
+      seen.push({ url: String(url), redirect: init?.redirect, hasSignal: init?.signal instanceof AbortSignal })
+      return new Response(null, { status: 301, headers: { location: "http://example.com/catalog.json" } })
+    }
+    await expect(fetchBytes("https://model-compare.dev/catalog.json", "catalog", { fetchImpl })).rejects.toThrow(
+      /leaves https/i,
+    )
+    expect(seen).toEqual([
+      { url: "https://model-compare.dev/catalog.json", redirect: "manual", hasSignal: true },
+    ])
+
+    const src = readFileSync("scripts/drift-check.mjs", "utf8")
+    expect(src).toMatch(/invokedDirectly\(import\.meta\.url,\s*process\.argv\[1\]\)/)
   })
 })

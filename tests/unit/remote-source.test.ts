@@ -141,7 +141,12 @@ describe("fetchRemote timeouts (F-01, design §4)", () => {
       now: () => NOW,
       timeoutMs: 20,
     })
-    expect(result).toEqual({ doc: seeded, acquiredAt: staleAt, fromCache: true })
+    expect(result).toEqual({
+      doc: seeded,
+      acquiredAt: staleAt,
+      fromCache: true,
+      warnings: [expect.stringMatching(/remote fetch failed.*using cached catalog/i)],
+    })
   })
 })
 
@@ -286,7 +291,12 @@ describe("fetchRemote", () => {
       now: () => NOW,
     })
 
-    expect(result).toEqual({ doc: seeded, acquiredAt: staleAt, fromCache: true })
+    expect(result).toEqual({
+      doc: seeded,
+      acquiredAt: staleAt,
+      fromCache: true,
+      warnings: ["remote fetch failed (network down); using cached catalog"],
+    })
     expect(fetcher.calls()).toBe(1)
   })
 
@@ -312,7 +322,12 @@ describe("fetchRemote", () => {
       now: () => NOW,
     })
 
-    expect(result).toEqual({ doc: seeded, acquiredAt: NOW - 10 * TTL, fromCache: true })
+    expect(result).toEqual({
+      doc: seeded,
+      acquiredAt: NOW - 10 * TTL,
+      fromCache: true,
+      warnings: [expect.stringMatching(/invalid JSON.*using cached catalog/)],
+    })
   })
 
   test("a non-OK status rejects with the status code named", async () => {
@@ -448,7 +463,12 @@ describe("fetchRemote body cap (hostile catalogURL hardening)", () => {
 
     const result = await fetchRemote(REMOTE_URL, storage, { fetch: impl, now: () => NOW })
 
-    expect(result).toEqual({ doc: seeded, acquiredAt: NOW - 10 * TTL, fromCache: true })
+    expect(result).toEqual({
+      doc: seeded,
+      acquiredAt: NOW - 10 * TTL,
+      fromCache: true,
+      warnings: [expect.stringMatching(/exceeds.*using cached catalog/)],
+    })
   })
 })
 
@@ -575,5 +595,148 @@ describe("pool-drop warnings (final-review BUG-02)", () => {
     expect(result.fromCache).toBe(true)
     expect(calls()).toBe(0)
     expect(result.warnings).toBeUndefined()
+  })
+})
+
+describe("fetchRemote URL validation and edge-case hardening (M3, M6)", () => {
+  test("rejects malformed, userinfo, loopback, private, and link-local initial URLs before calling fetch (M3)", async () => {
+    const { storage } = memoryStorage()
+    for (const bad of [
+      "https://",
+      "https://user:pass@models.example.com/catalog.json",
+      "https://localhost/catalog.json",
+      "https://127.0.0.1/catalog.json",
+      "https://10.0.0.1/catalog.json",
+      "https://169.254.169.254/latest/meta-data/",
+      "https://[::1]/catalog.json",
+      "https://[::ffff:169.254.169.254]/latest",
+      "https://[::ffff:0:127.0.0.1]/catalog.json",
+      "https://[::ffff:0:169.254.169.254]/latest",
+      "https://[64:ff9b:1::127.0.0.1]/catalog.json",
+      "https://[2002:7f00:1::]/catalog.json",
+      "https://[2002:a9fe:a9fe::]/catalog.json",
+      "https://[fec0::1]/catalog.json",
+      "https://[100::1]/catalog.json",
+      "https://localhost.localdomain/catalog.json",
+      "https://ip6-localhost/catalog.json",
+      "https://ip6-loopback/catalog.json",
+    ]) {
+      let called = false
+      const impl: typeof fetch = async () => {
+        called = true
+        return new Response(JSON.stringify(doc()), { status: 200 })
+      }
+      const reason = await rejectionOf(fetchRemote(bad, storage, { fetch: impl, now: () => NOW }))
+      expect(reason, bad).toContain("remote source failed")
+      expect(called, bad).toBe(false)
+    }
+  })
+
+  test("rejects redirects to loopback, private, link-local, or credentialed URLs before following (M3)", async () => {
+    const { storage } = memoryStorage()
+    for (const target of [
+      "https://127.0.0.1/catalog.json",
+      "https://169.254.169.254/latest/meta-data/",
+      "https://10.1.2.3/catalog.json",
+      "https://[::1]/catalog.json",
+      "https://user:pass@models.example.com/catalog.json",
+    ]) {
+      const seen: string[] = []
+      const impl: typeof fetch = async (input) => {
+        seen.push(String(input))
+        return new Response(null, { status: 302, headers: { location: target } })
+      }
+      const reason = await rejectionOf(fetchRemote(REMOTE_URL, storage, { fetch: impl, now: () => NOW }))
+      expect(reason, target).toContain("remote source failed")
+      expect(seen, target).toEqual([REMOTE_URL])
+    }
+  })
+
+  test("cancels the response body on non-2xx status (M6b)", async () => {
+    const { storage } = memoryStorage()
+    let cancelled = false
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode("not found"))
+      },
+      cancel() {
+        cancelled = true
+      },
+    })
+    const impl: typeof fetch = async () => new Response(stream, { status: 503 })
+    const reason = await rejectionOf(fetchRemote(REMOTE_URL, storage, { fetch: impl, now: () => NOW }))
+    expect(reason).toContain("HTTP status 503")
+    expect(cancelled).toBe(true)
+  })
+
+  test("reports a body-read timeout as a timeout rather than invalid JSON (M6c)", async () => {
+    const { storage } = memoryStorage()
+    let cancelled = false
+    const stalledStream = new ReadableStream<Uint8Array>({
+      pull() {
+        return new Promise(() => {}) // never yields another chunk
+      },
+      cancel() {
+        cancelled = true
+      },
+    })
+    const impl: typeof fetch = async () => new Response(stalledStream, { status: 200 })
+    const reason = await rejectionOf(
+      fetchRemote(REMOTE_URL, storage, { fetch: impl, now: () => NOW, timeoutMs: 30 }),
+    )
+    expect(reason).toContain("remote source failed")
+    expect(reason).toMatch(/timed out/i)
+    expect(reason).not.toMatch(/invalid JSON/i)
+    expect(cancelled).toBe(true)
+  })
+
+  test("treats a future-dated cached record (negative age) as stale and revalidates (M6d)", async () => {
+    const { storage } = memoryStorage()
+    await seedCache(storage, NOW + 60_000) // acquiredAt is in the future → age < 0
+    const fresh = doc()
+    fresh.generated_at = "2026-10-12T00:00:00+00:00"
+    const fetcher = fetchReturns(JSON.stringify(fresh))
+
+    const result = await fetchRemote(REMOTE_URL, storage, { fetch: fetcher.fetch, now: () => NOW })
+    expect(fetcher.calls()).toBe(1)
+    expect(result.fromCache).toBe(false)
+    expect(result.doc.generatedAt).toBe("2026-10-12T00:00:00+00:00")
+  })
+
+  test("handles redirect response with missing headers object without throwing TypeError (#8)", async () => {
+    const { storage } = memoryStorage()
+    const impl = (async () => ({ status: 302, ok: false, headers: undefined })) as unknown as typeof fetch
+    const reason = await rejectionOf(fetchRemote(REMOTE_URL, storage, { fetch: impl, now: () => NOW }))
+    expect(reason).toContain("without a Location header")
+  })
+
+  test("caller AbortSignal cancels in-flight fetch and prevents cache writes (#4)", async () => {
+    const { storage, map } = memoryStorage()
+    const controller = new AbortController()
+    let seenSignal: AbortSignal | undefined
+    let resolveFetch!: (res: Response) => void
+    const impl: typeof fetch = (_input, init) => {
+      seenSignal = init?.signal ?? undefined
+      return new Promise((resolve) => {
+        resolveFetch = resolve
+      })
+    }
+    const pending = fetchRemote(REMOTE_URL, storage, {
+      fetch: impl,
+      now: () => NOW,
+      signal: controller.signal,
+    })
+    await new Promise((r) => setTimeout(r, 0))
+    expect(seenSignal).toBeDefined()
+    expect(seenSignal?.aborted).toBe(false)
+
+    controller.abort(new Error("unloaded"))
+    expect(seenSignal?.aborted).toBe(true)
+
+    // Even if the stub ignores the signal and resolves 200 OK later, nothing is cached.
+    resolveFetch(new Response(JSON.stringify(doc()), { status: 200 }))
+    const reason = await rejectionOf(pending)
+    expect(reason).toContain("aborted")
+    expect(map.size).toBe(0)
   })
 })

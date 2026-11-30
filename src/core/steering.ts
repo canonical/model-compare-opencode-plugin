@@ -12,7 +12,7 @@
 // and the steeringFor cases here); a semantic change to one must be mirrored
 // in the other.
 
-import { GATEWAY_EFFORTS, gatewayEffort } from "./reasoning"
+import { GATEWAY_EFFORTS, gatewayEffort, isSelectableDepth } from "./reasoning"
 import type { ModelEntry, Priority, SteeringVerdict } from "./types"
 
 // A model reference as the hook event carries it (`event.model`), mirroring
@@ -98,12 +98,15 @@ export function reasoningEffortFor(
   if (pick === undefined || pick.id === null) return null
   if (bodyModel !== undefined && bodyModel !== pick.id) return null
   const entry = models.get(pick.id)
-  const reasoning = entry?.reasoning
+  if (entry === undefined) return null
+  const reasoning = entry.reasoning
   // An explicitly present `preferred_effort: null` means "do not pin" (never
   // fall back); only an absent field (pre-update catalog) uses qualityEffort.
   const hasPreferred = reasoning !== undefined && Object.hasOwn(reasoning, "preferred_effort")
-  const effort = gatewayEffort(hasPreferred ? reasoning.preferred_effort : entry?.qualityEffort)
+  const effort = gatewayEffort(hasPreferred ? reasoning.preferred_effort : entry.qualityEffort)
+  if (effort === null) return null
   if (effort === "none" && reasoning?.mandatory === true) return null
+  if (reasoning !== undefined && !isSelectableDepth(entry, effort)) return null
   return effort
 }
 
@@ -173,13 +176,15 @@ export function injectSteering(body: unknown, steering: Steering): unknown {
 }
 
 // The body with `reasoning: { effort }` added — or the input untouched when
-// it already carries `reasoning` or the legacy `reasoning_effort` field (an
-// explicit #variant, user config or another plugin wins; the plugin never
-// clobbers a reasoning choice it did not make) or is not a JSON object.
+// it already carries `reasoning`, the legacy `reasoning_effort` field, or any
+// per-turn / provider-native effort marker (an explicit #variant, per-turn
+// marker, user config or another plugin wins; the plugin never clobbers or
+// conflicts with a reasoning choice it did not make) or is not a JSON object.
 // Reference inequality is the wiring's "re-create the Request" signal.
 export function injectReasoning(body: unknown, effort: string): unknown {
   if (!isPlainObject(body)) return body
   if (Object.hasOwn(body, "reasoning") || Object.hasOwn(body, "reasoning_effort")) return body
+  if (requestedEffortOf(body, undefined, null) !== null) return body
   return { ...body, reasoning: { effort } }
 }
 
@@ -282,18 +287,49 @@ export function providerPart(ref: string): string {
 
 // Tri-state served-endpoint verdict for one response: compare the response's
 // `provider` string against the steering `order` actually applied to the
-// request. An absent/unparseable provider returns `{ endpoint: null, steering:
-// "unknown" }`; an absent/empty order returns `{ endpoint: provider, steering:
-// "unknown" }`; otherwise returns "in-order" or "not-in-order".
+// request (and, when catalog `endpoints` metadata is available, each order
+// tag's mapped `providerName` display name — e.g. `mancer/fp8` -> "Mancer 2",
+// `google-vertex/global` -> "Google", `claude-on-aws` -> "Claude Platform on AWS").
+// An absent/unparseable provider returns `{ endpoint: null, steering: "unknown" }`;
+// an absent/empty order returns `{ endpoint: provider, steering: "unknown" }`;
+// otherwise returns "in-order" or "not-in-order".
 export function captureEndpoint(
   provider: string | null,
   order: string[] | null,
+  endpoints?: ModelEntry["endpoints"],
 ): { endpoint: string | null; steering: SteeringVerdict } {
   if (provider === null) return { endpoint: null, steering: "unknown" }
   const served = normalizeProvider(providerPart(provider))
   if (served === "") return { endpoint: null, steering: "unknown" }
   const entries = order ?? []
   if (entries.length === 0) return { endpoint: provider, steering: "unknown" }
-  const matched = entries.some((entry) => normalizeProvider(providerPart(entry)) === served)
+  const namesByTag = new Map<string, Set<string>>()
+  const namesBySlug = new Map<string, Set<string>>()
+  for (const ep of endpoints ?? []) {
+    const normName = normalizeProvider(ep.providerName)
+    if (normName === "" || ep.tag === "") continue
+    let tagSet = namesByTag.get(ep.tag)
+    if (tagSet === undefined) {
+      tagSet = new Set()
+      namesByTag.set(ep.tag, tagSet)
+    }
+    tagSet.add(normName)
+    const slug = normalizeProvider(providerPart(ep.tag))
+    if (slug !== "") {
+      let slugSet = namesBySlug.get(slug)
+      if (slugSet === undefined) {
+        slugSet = new Set()
+        namesBySlug.set(slug, slugSet)
+      }
+      slugSet.add(normName)
+    }
+  }
+  const matched = entries.some((entry) => {
+    const slug = normalizeProvider(providerPart(entry))
+    if (slug === served) return true
+    if (namesByTag.get(entry)?.has(served) === true) return true
+    if (slug !== "" && namesBySlug.get(slug)?.has(served) === true) return true
+    return false
+  })
   return { endpoint: provider, steering: matched ? "in-order" : "not-in-order" }
 }

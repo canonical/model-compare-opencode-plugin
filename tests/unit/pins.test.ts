@@ -203,6 +203,29 @@ describe("resolve — fresh catalog", () => {
     expect(r.pin).toBeNull()
     expect(r.notices).toEqual([])
   })
+
+  test("unnormalized published weights still evaluate minLead on the [0, 1] scale (M7)", () => {
+    const stored = pin("a/pin", NOW - 1000)
+    const r = resolveOver({
+      catalog: catalog(
+        [entry("a/pin", 0.5), entry("a/rival", 0.51)],
+        ["a/rival", "a/pin"],
+        { quality: 100, price: 0, context: 0, age: 0 }, // unnormalized!
+      ),
+      stored,
+      minLead: 0.05, // true lead is 0.01 < 0.05
+    })
+    expect(r.targetId).toBe("a/pin")
+    expect(r.source).toBe("pin")
+  })
+
+  test("rankings referencing an unknown model ID do not adopt the phantom model (M7)", () => {
+    const r = resolveOver({
+      catalog: catalog([entry("a/real", 0.7)], ["ghost/phantom", "a/real"]),
+    })
+    expect(r.targetId).toBe("a/real")
+    expect(r.source).toBe("pick")
+  })
 })
 
 describe("resolve — without a catalog", () => {

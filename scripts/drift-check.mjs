@@ -33,7 +33,8 @@
 
 import { createHash } from "node:crypto"
 import { readFileSync } from "node:fs"
-import { pathToFileURL } from "node:url"
+import { fetchHttps } from "./lib/https-fetch.mjs"
+import { invokedDirectly } from "./lib/invoked-directly.mjs"
 
 const PUBLISHED_URL = "https://model-compare.dev/catalog.json"
 const PRIORITIES = ["balanced", "price", "quality"] // the plugin's Priority (src/core/types.ts)
@@ -146,14 +147,12 @@ export function checkRankings(catalog) {
 
 // ---- CLI --------------------------------------------------------------------
 
-async function fetchBytes(url, what) {
-  const res = await fetch(url, { signal: AbortSignal.timeout(30_000) })
-  // Ruling 9's policy extends to this tooling: a redirect chain that lands on
-  // http delivers the body over plaintext — refuse it rather than validate it.
-  if (!res.url.startsWith("https://")) {
-    throw new Error(`${what}: landed on non-https (${res.url}); refusing the body`)
+export async function fetchBytes(url, what, opts = {}) {
+  const res = await fetchHttps(url, what, opts)
+  if (!res.ok) {
+    await res.body?.cancel().catch(() => {})
+    throw new Error(`${what}: HTTP ${res.status} for ${url}`)
   }
-  if (!res.ok) throw new Error(`${what}: HTTP ${res.status} for ${url}`)
   return Buffer.from(await res.arrayBuffer())
 }
 
@@ -204,4 +203,4 @@ async function main() {
   process.exit(failed ? 1 : 0)
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) await main()
+if (invokedDirectly(import.meta.url, process.argv[1])) await main()

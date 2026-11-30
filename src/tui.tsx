@@ -80,10 +80,24 @@ import { ModelCompare } from "./rpc"
 const TOAST_MS = 6_000
 const RESYNC_MS = 30_000
 
-// The plugin package name fragment this entry shares state with: the config
-// lookup matches `plugins[].package` entries against it to read the runtime
-// plugin's options (defaultPriority) through the client's config API.
-const PACKAGE_FRAGMENT = "model-compare-opencode-plugin"
+// The plugin package name this entry shares state with: the config lookup
+// matches `plugins[].package` entries against it when falling back from
+// context.options (defaultPriority) through the client's config API.
+const PACKAGE_NAME = "model-compare-opencode-plugin"
+
+function isThisPluginPackage(pkg: string): boolean {
+  if (pkg === PACKAGE_NAME || pkg.startsWith(`${PACKAGE_NAME}@`)) return true
+  if (
+    pkg.startsWith("./") ||
+    pkg.startsWith("../") ||
+    pkg.startsWith("/") ||
+    pkg.startsWith("file://")
+  ) {
+    const segments = pkg.replace(/^file:\/\//, "").split(/[\\/]+/)
+    return segments.includes(PACKAGE_NAME)
+  }
+  return false
+}
 // The RPC event the /model-compare command emits (see src/rpc.ts; the wire
 // name is prefixed with the RPC's id).
 const REPORT_EVENT = "rpc.model-compare.report"
@@ -108,20 +122,6 @@ const PREFERENCES_KEY = "preferences"
 function isPriority(value: unknown): value is Priority {
   return PRIORITIES.includes(value as Priority)
 }
-
-// The list dialogs' lifecycle token (see showListDialog): a module-scope
-// generation counter, bumped every time a dialog is armed, plus the armed
-// dialog's close. A dialog's close() tears down the shared state (the modal
-// keymap layer, the host dialog) only while that dialog is STILL the armed
-// one — a stale close must not clear a newer dialog's keyboard and surface —
-// and arming a new dialog closes whatever is still armed first.
-let dialogGeneration = 0
-let armedClose: (() => void) | null = null
-// The armed dialog's reveal hook (see showListDialog): its own
-// revealOnFrame, exposed module-scope so the setup-scope resize handler can
-// re-reveal the cursor when a resize re-caps the row area under it. Set
-// when a dialog is armed, cleared by its close() alongside armedClose.
-let armedReveal: ((center: boolean) => void) | null = null
 
 function StatusLine(props: { line: () => string; fg?: ColorInput }) {
   return <text fg={props.fg}>{props.line()}</text>
@@ -332,7 +332,10 @@ function toReportEntries(raw: unknown): ReportEntry[] {
     return [
       {
         priority: entry.priority as Priority,
-        rank: typeof entry.rank === "number" ? entry.rank : null,
+        rank:
+          typeof entry.rank === "number" && Number.isInteger(entry.rank) && entry.rank > 0
+            ? entry.rank
+            : null,
         // The F-20 split: `id`, `score`, and `alternative` are display-only
         // and sanitized here; `value` stays raw for switching, and `effort`
         // stays raw so gatewayEffort() sees the un-sanitized value (`quality`,
@@ -383,10 +386,20 @@ function toCapture(raw: unknown): CapturePayload | null {
   return { provider, endpoint, model, steering }
 }
 
-// The footer's steering note, defensively normalized: anything but a
-// non-empty string means the note does not render (no steering data).
+// The footer's steering note, defensively normalized and flattened (F-20) at
+// the trust boundary: control characters, newlines, and ANSI escape sequences
+// are stripped before rendering, and anything that flattens to "" is omitted.
 function toSteeringNote(raw: unknown): string | null {
-  return typeof raw === "string" && raw !== "" ? raw : null
+  if (typeof raw !== "string") return null
+  const clean = sanitizeCatalogText(raw)
+  return clean === "" ? null : clean
+}
+
+// The report payload's age label, sanitized at the trust boundary (F-20).
+function toAge(raw: unknown): string | null {
+  if (typeof raw !== "string") return null
+  const clean = sanitizeCatalogText(raw)
+  return clean === "" ? null : clean
 }
 
 // One served-endpoint attribute (quantization or effort), normalized at the
@@ -495,6 +508,7 @@ export default Plugin.define({
     void context.client.plugin
       .check({ location, target: "model-compare-opencode-plugin" })
       .then((result) => {
+        if (disposed) return
         const current = result.data.find(
           (plugin) => plugin.id === "model-compare" && plugin.state.status === "active",
         )
@@ -508,6 +522,13 @@ export default Plugin.define({
       })
       .catch(() => {})
 
+    // Instance-scoped dialog lifecycle state (M8): scoped per setup() so an
+    // older plugin instance unloading can never close or interfere with a
+    // newer instance's open dialog.
+    let dialogGeneration = 0
+    let armedClose: (() => void) | null = null
+    let armedReveal: ((center: boolean) => void) | null = null
+
     // The terminal's size, reactive: the renderer emits "resize" carrying the
     // fresh dimensions, and the dialogs' row-area caps must track font-size
     // and window changes the way the host's own dialogs do (the palette caps
@@ -518,6 +539,7 @@ export default Plugin.define({
       height: context.renderer.height,
     })
     const onRendererResize = (width: number, height: number) => {
+      if (disposed) return
       setTerminalSize({ width, height })
       // A resize re-caps the armed dialog's row area under its cursor: the
       // reveal re-runs on the next frame (see showListDialog's
@@ -538,6 +560,10 @@ export default Plugin.define({
     let disposed = false
     let selectTimer: ReturnType<typeof setTimeout> | undefined
     let switchCheckSeq = 0
+    let picksRequestSeq = 0
+    let reportRequestSeq = 0
+    let endpointRequestSeq = 0
+    let useBestRequestSeq = 0
     // The report dialog's hand-off: the /model-compare event callback runs
     // ownerless (data.listen), and a dialog mounted from an ownerless
     // callback renders but its keyboard never attaches — the mount lands
@@ -562,14 +588,13 @@ export default Plugin.define({
       label: string
     } | null>(null)
 
-    // The registry view, reactive: OpenCode's data layer updates the list
-    // when the runtime plugin's reloads commit, so the memo re-runs. Created
-    // at setup scope (see the owner-discipline note above): the footers'
-    // slots and the flip-watch effect below read it inside the root, and the
-    // keymap layer's run() reads it outside — a memo works from both.
+    // Raw registry list for this instance's location: `undefined` means the
+    // data layer has not synced yet (M9 — distinct from an empty loaded array
+    // so startup does not seed null picks and fire spurious flip toasts).
+    const rawModels = createMemo(() => context.data.location.model.list(location))
     const aliases = createMemo<AliasView[]>(() =>
       readAliasViews(
-        (context.data.location.model.list(location) ?? []) as Array<{
+        (rawModels() ?? []) as Array<{
           id?: unknown
           name?: unknown
           enabled?: unknown
@@ -611,12 +636,51 @@ export default Plugin.define({
       return typeof directory === "string" && directory !== "" ? directory : undefined
     }
 
-    // The runtime plugin's configured default priority, read through the
-    // client's config API: the config documents carry `plugins[].options`.
-    // Falls back to "balanced" when the option is absent or unreadable.
-    async function readDefaultPriority(): Promise<"balanced" | "price" | "quality"> {
+    // Location and aliases for a given session (M10): a worktree tab reads its
+    // own directory's model registry rather than this instance's. A cold
+    // foreign registry (`undefined`) returns `[]` (never the host instance's
+    // aliases) so a worktree never displays or switches on host picks.
+    function locationForSession(sessionID: string | null): typeof location {
+      const directory = sessionID === null ? undefined : sessionDirectoryOf(sessionID)
+      return directory === undefined ? location : { directory }
+    }
+
+    function aliasesForLocation(targetLocation: typeof location): AliasView[] {
+      const targetDir = (targetLocation as { directory?: string } | undefined)?.directory
+      if (targetDir === undefined || targetDir === here) return aliases()
+      const foreign = context.data.location.model.list(targetLocation)
+      if (foreign === undefined) return []
+      return readAliasViews(
+        foreign as Array<{
+          id?: unknown
+          name?: unknown
+          enabled?: unknown
+          modelID?: unknown
+        }>,
+      )
+    }
+
+    function optionDefaultPriority(): Priority | null {
+      const raw = (context.options as Record<string, unknown> | undefined)?.defaultPriority
+      return isPriority(raw) ? raw : null
+    }
+
+    // The runtime plugin's configured default priority (M10): prefers
+    // context.options.defaultPriority for this instance's own location, and
+    // queries context.client.config.get({ location }) (preferring the
+    // last / most-specific matching document entry) when reading a foreign
+    // worktree session or when context.options leaves defaultPriority unset.
+    // Foreign directories never inherit this host instance's `context.options`.
+    async function readDefaultPriority(targetDirectory?: string): Promise<Priority> {
+      const fromOptions = optionDefaultPriority()
+      const isForeign = targetDirectory !== undefined && targetDirectory !== here
+      if (!isForeign && fromOptions !== null) return fromOptions
       try {
-        const entries = await context.client.config.get()
+        const configDir = targetDirectory ?? here
+        const entries = await context.client.config.get(
+          configDir === undefined ? undefined : { location: { directory: configDir } },
+        )
+        let matched: Priority | null = null
         for (const entry of entries ?? []) {
           // ConfigEntry is a union; only document entries carry the config.
           if (entry.type !== "document") continue
@@ -626,17 +690,16 @@ export default Plugin.define({
             if (typeof plugin !== "object" || plugin === null) continue
             const record = plugin as { package?: unknown; options?: Record<string, unknown> }
             const pkg = typeof record.package === "string" ? record.package : ""
-            if (!pkg.includes(PACKAGE_FRAGMENT)) continue
+            if (!isThisPluginPackage(pkg)) continue
             const priority = record.options?.defaultPriority
-            if (priority === "balanced" || priority === "price" || priority === "quality") {
-              return priority
-            }
+            if (isPriority(priority)) matched = priority
           }
         }
+        if (matched !== null) return matched
       } catch {
-        // Unreadable config: the default applies (§3 semantics).
+        // Unreadable config: fall back to default (§3 semantics).
       }
-      return "balanced"
+      return isForeign ? "balanced" : (fromOptions ?? "balanced")
     }
 
     // Switch to one of the plugin's aliases — the shared decision chain
@@ -646,14 +709,14 @@ export default Plugin.define({
     // and opens it — the pick is the session's starting model. A disabled
     // alias refuses before anything is created.
     async function switchToPriority(priority: Priority): Promise<void> {
-      const views = aliases()
+      const sessionID = currentSessionID()
+      const views = aliasesForLocation(locationForSession(sessionID))
       if (!views.some((view) => view.priority === priority && view.enabled)) {
         notify(useBestRefusal(priority), "error")
         return
       }
       const view = views.find((item) => item.priority === priority)
       const notice = useBestNotice(priority, view?.modelID ?? pickFromName(view?.name ?? ""))
-      const sessionID = currentSessionID()
       if (sessionID === null) {
         await createSessionOnModel(
           { providerID: ALIAS_PROVIDER, id: aliasId(priority) },
@@ -668,6 +731,7 @@ export default Plugin.define({
           sessionID,
           model: { providerID: ALIAS_PROVIDER, id: aliasId(priority) },
         })
+        if (disposed) return
         notify(notice)
         // The switch landed on the session; whether the TUI's PROMPT follows
         // is a separate question (bug #57771). Best-effort and off the
@@ -679,7 +743,9 @@ export default Plugin.define({
           seq,
         ).catch(() => {})
       } catch (error) {
-        notify(`use-best failed: ${error instanceof Error ? error.message : String(error)}`, "error")
+        if (!disposed) {
+          notify(`use-best failed: ${error instanceof Error ? error.message : String(error)}`, "error")
+        }
       }
     }
 
@@ -757,6 +823,7 @@ export default Plugin.define({
           sessionID,
           model: { providerID: ALIAS_PROVIDER, id, ...(bound === undefined ? {} : { variant: bound }) },
         })
+        if (disposed) return
         // F-20: `id` here is the raw catalog id (the switch needs it) — the
         // toast shows the flattened form so it cannot be line-injected.
         notify(pickNotice(id, advertised, bound))
@@ -770,7 +837,9 @@ export default Plugin.define({
           seq,
         ).catch(() => {})
       } catch (error) {
-        notify(`switch failed: ${error instanceof Error ? error.message : String(error)}`, "error")
+        if (!disposed) {
+          notify(`switch failed: ${error instanceof Error ? error.message : String(error)}`, "error")
+        }
       }
     }
 
@@ -784,14 +853,17 @@ export default Plugin.define({
     ): Promise<boolean> {
       try {
         const session = await context.client.session.create({ model })
+        if (disposed) return false
         context.ui.router.navigate({ type: "session", sessionID: session.id })
         notify(success)
         return true
       } catch (error) {
-        notify(
-          `could not open a session: ${error instanceof Error ? error.message : String(error)}`,
-          "error",
-        )
+        if (!disposed) {
+          notify(
+            `could not open a session: ${error instanceof Error ? error.message : String(error)}`,
+            "error",
+          )
+        }
         return false
       }
     }
@@ -860,7 +932,7 @@ export default Plugin.define({
       // dialog surface shows through.
       const transparent = RGBA.fromInts(0, 0, 0, 0)
 
-      // This dialog's lifecycle token: its generation in the module-scope
+      // This dialog's lifecycle token: its generation in the instance-scoped
       // counter. Replaced dialogs are closed first (below), so a close()
       // that finds a newer generation knows it lost ownership and must not
       // touch the armed dialog's shared state.
@@ -1096,13 +1168,10 @@ export default Plugin.define({
                 })
               })()}
             </scrollbox>
-            {footerLines.map((line) => (
-              <box paddingLeft={4}>
+            <box paddingLeft={4} flexDirection="column">
+              {[...footerLines, "Details: https://model-compare.dev"].map((line) => (
                 <text fg={muted}>{line}</text>
-              </box>
-            ))}
-            <box paddingLeft={4}>
-              <text fg={muted}>Details: https://model-compare.dev</text>
+              ))}
             </box>
           </box>
         ),
@@ -1163,7 +1232,7 @@ export default Plugin.define({
         if (!alive) return
         void updatePreferences((draft) => {
           draft.warnMaskedSwitch = false
-        })
+        }).catch(() => {})
         close()
       }
 
@@ -1232,10 +1301,22 @@ export default Plugin.define({
     // (switchToPriority's guard). Choosing an available priority switches
     // the session to it — or, with no session open, creates one bound to
     // it (the opening screen's path; opening the dialog never does).
-    function showPicksDialog(): void {
+    async function showPicksDialog(): Promise<void> {
+      const sessionID = currentSessionID()
+      const seq = ++picksRequestSeq
+      const targetLocation = locationForSession(sessionID)
+      const foreignDirectory = sessionID === null ? undefined : sessionDirectoryOf(sessionID)
+      if (
+        foreignDirectory !== undefined &&
+        foreignDirectory !== here &&
+        context.data.location.model.list(targetLocation) === undefined
+      ) {
+        await context.data.location.model.sync(targetLocation).catch(() => {})
+        if (disposed || seq !== picksRequestSeq || currentSessionID() !== sessionID) return
+      }
       ++switchCheckSeq
       setPendingWarning(null)
-      const views = aliases()
+      const views = aliasesForLocation(targetLocation)
       const rows: ListRow[] = PRIORITIES.map((priority) => {
         const view = views.find((item) => item.priority === priority)
         const enabled = view !== undefined && view.enabled !== false
@@ -1246,7 +1327,7 @@ export default Plugin.define({
         }
       })
       showListDialog("Model Compare — current picks", rows, (row) => {
-        void switchToPriority(row.value as Priority)
+        void switchToPriority(row.value as Priority).catch(() => {})
       })
     }
 
@@ -1313,9 +1394,11 @@ export default Plugin.define({
       // chosen at OPEN time (the host's own dialogs do the same): a resize
       // while the dialog is open re-caps the row area but does not re-size the
       // dialog; reopening picks up the new width class.
-      const dialogSize: "medium" | "large" = terminalSize().width > 96 ? "large" : "medium"
+      const termW = terminalSize().width
+      const dialogSize: "medium" | "large" = termW > 96 ? "large" : "medium"
+      const dialogW = Math.min(dialogSize === "large" ? 88 : 60, Math.max(0, termW))
       // 2 list insets + 6 row insets leave the row content budget.
-      const contentW = (dialogSize === "large" ? 88 : 60) - 8
+      const contentW = Math.max(0, dialogW - 8)
       // Sanitize cell strings at render time (F-20) rather than in
       // toReportEntries so `entry.effort` stays raw for gatewayEffort() below.
       const qualText = (entry: ReportEntry): string => sanitizeCatalogText(entry.quality)
@@ -1420,7 +1503,10 @@ export default Plugin.define({
       // removed: it overflowed the dialog's padding and made the picker too
       // tall (the alt+e toast carries the same capture).
       const footerLines: string[] = []
-      if (data.steeringNote !== null) footerLines.push(data.steeringNote)
+      if (data.steeringNote !== null) {
+        const cleanNote = sanitizeCatalogText(data.steeringNote)
+        if (cleanNote !== "") footerLines.push(cleanNote)
+      }
       if (
         data.entries.some(
           (entry) => entry.effortBasis === "unlabeled" && sanitizeCatalogText(entry.effort) !== "",
@@ -1428,8 +1514,9 @@ export default Plugin.define({
       ) {
         footerLines.push("~ = assumed effort (scored without an effort label)")
       }
+      const displayAge = data.age === null ? "unknown" : sanitizeCatalogText(data.age) || "unknown"
       showListDialog(
-        `Model Compare — top 5 (data age: ${data.age ?? "unknown"})`,
+        `Model Compare — top 5 (data age: ${displayAge})`,
         rows,
         (row) => {
           // The advertisement is only half the contract: bind it when the
@@ -1456,7 +1543,7 @@ export default Plugin.define({
           )
           const sessionID = data.sessionID
           if (sessionID !== null) {
-            void switchToModel(sessionID, row.value, advertised, bound)
+            void switchToModel(sessionID, row.value, advertised, bound).catch(() => {})
             return
           }
           // The opening screen: the pick becomes a NEW session's model —
@@ -1465,7 +1552,7 @@ export default Plugin.define({
           void createSessionOnModel(
             { providerID: ALIAS_PROVIDER, id: row.value, ...(bound === undefined ? {} : { variant: bound }) },
             pickNotice(row.value, advertised, bound),
-          )
+          ).catch(() => {})
         },
         footerLines,
         dialogSize,
@@ -1482,6 +1569,7 @@ export default Plugin.define({
     // and dropping its events left alt+shift+m and /model-compare silent
     // there (observed live, 2026-11-08).
     const offReportEvent = context.data.listen(({ details }) => {
+      if (disposed) return
       const event = details as {
         type?: unknown
         data?: {
@@ -1504,7 +1592,7 @@ export default Plugin.define({
       // the dialog (the alt+e toast owns it).
       setPendingReport({
         sessionID: eventSessionID,
-        age: typeof data.age === "string" ? data.age : null,
+        age: toAge(data.age),
         entries,
         steeringNote: toSteeringNote(data.steeringNote),
       })
@@ -1522,6 +1610,7 @@ export default Plugin.define({
     // the emit is once-per-session — but noise from unopened sessions is the
     // worse failure; the notice is about the session the user interacts with.
     const offCannotSteerEvent = context.data.listen(({ details }) => {
+      if (disposed) return
       const event = details as {
         type?: unknown
         data?: { sessionID?: unknown }
@@ -1539,6 +1628,7 @@ export default Plugin.define({
     // palette command and the picks dialog toast directly, so this listener
     // is the slash command's half of the same feedback.
     const offUseBestEvent = context.data.listen(({ details }) => {
+      if (disposed) return
       const event = details as {
         type?: unknown
         data?: { sessionID?: unknown; message?: unknown; ok?: unknown; priority?: unknown }
@@ -1573,32 +1663,58 @@ export default Plugin.define({
 
       // Keep the data layer fresh: a belt-and-braces re-sync, since the
       // registry also updates reactively. Cleared on unload below.
-      void context.data.location.model.sync(location)
+      void context.data.location.model.sync(location).catch(() => {})
       resyncTimer = setInterval(() => {
         void context.data.location.model.sync(location).catch(() => {})
       }, RESYNC_MS)
 
+      // Hydrate a foreign worktree session's model registry reactively when
+      // that session becomes active so the prompt footer status line and
+      // shortcuts observe the worktree's own aliases instead of staying cold.
+      createEffect(() => {
+        const sessionID = currentSessionID()
+        if (sessionID === null) return
+        const directory = sessionDirectoryOf(sessionID)
+        if (directory === undefined || directory === here) return
+        if (context.data.location.model.list({ directory }) === undefined) {
+          void context.data.location.model.sync({ directory }).catch(() => {})
+        }
+      })
+
       // The status line in both footers, in the theme's text color (read
-      // inside the render, so a theme switch re-renders).
+      // inside the render, so a theme switch re-renders). The prompt footer
+      // resolves aliases for the active session's directory so worktree tabs
+      // show their own instance's pick.
       disposePromptFooter = context.ui.slot({
         append: "prompt.footer.status",
-        render: () => <StatusLine line={line} fg={context.theme.text.base} />,
+        render: (input) => (
+          <StatusLine
+            line={() =>
+              statusLine(
+                aliasesForLocation(
+                  locationForSession(
+                    (input as { sessionID?: string } | undefined)?.sessionID ?? currentSessionID(),
+                  ),
+                ),
+              )
+            }
+            fg={context.theme.text.base}
+          />
+        ),
       })
       disposeHomeFooter = context.ui.slot({
         append: "home.footer.status",
         render: () => <StatusLine line={line} fg={context.theme.text.base} />,
       })
 
-      // Toast when a pick flips. A real per-priority diff over the pick ids
-      // — the previous pick string or null per priority — so only the
-      // priorities whose pick ACTUALLY changed toast: a "(fallback)"
-      // name-marker change with the same pick is not a flip, and going
-      // disabled (enabled→disabled, pick → null) is never toasted. The first
-      // observation after load only seeds the map (a load is not a change);
-      // when several flips land in one reload, each changed priority gets
-      // its own toast.
-      const previousPicks = new Map<Priority, string | null>()
+      // Toast when a pick flips (M9): ignore an unloaded registry (`undefined`
+      // from model.list) so startup never seeds null and fires 3 spurious flip
+      // toasts once the initial sync arrives, and track each priority's last
+      // non-null pick so transient null/disabled blips never trigger a false
+      // flip when the same pick returns.
+      const previousPicks = new Map<Priority, string>()
       createEffect(() => {
+        if (rawModels() === undefined) return
         const byPriority = new Map<Priority, AliasView>(
           aliases().map((view) => [view.priority, view]),
         )
@@ -1607,15 +1723,15 @@ export default Plugin.define({
           // The pick IDENTITY: the "(fallback)" marker is a name decoration,
           // not part of the pick — compare and toast without it. No
           // observable pick (disabled, or a name with no arrow and no
-          // modelID) reads as null.
+          // modelID) reads as null and never overwrites the last known pick.
           const pick =
             view === undefined || view.enabled === false
               ? null
               : ((view.modelID ?? pickFromName(view.name))?.replace(/ \(fallback\)$/, "") ?? null)
-          const seen = previousPicks.has(p)
-          const before = previousPicks.get(p) ?? null
+          if (pick === null) continue
+          const before = previousPicks.get(p)
           previousPicks.set(p, pick)
-          if (!seen || pick === null || pick === before) continue
+          if (before === undefined || pick === before) continue
           // F-20: the pick is catalog-derived — flattened for the toast.
           notify(`Model Compare: ${p} → ${sanitizeCatalogText(pick)}`)
         }
@@ -1669,11 +1785,14 @@ export default Plugin.define({
       palette: true,
       run: async () => {
         const sessionID = currentSessionID()
+        const seq = ++reportRequestSeq
         if (sessionID !== null) {
           try {
             await context.client.session.command({ sessionID, name: "model-compare", text: "" })
           } catch (error) {
-            notify(`report failed: ${error instanceof Error ? error.message : String(error)}`, "error")
+            if (!disposed && seq === reportRequestSeq && currentSessionID() === sessionID) {
+              notify(`report failed: ${error instanceof Error ? error.message : String(error)}`, "error")
+            }
           }
           return
         }
@@ -1682,17 +1801,20 @@ export default Plugin.define({
             {},
             here === undefined ? undefined : { location: { directory: here } },
           )
+          if (disposed || seq !== reportRequestSeq || currentSessionID() !== null) return
           const data = report as
             | { age?: unknown; entries?: unknown; steeringNote?: unknown }
             | undefined
           showReportDialog({
             sessionID: null,
-            age: typeof data?.age === "string" ? data.age : null,
+            age: toAge(data?.age),
             entries: toReportEntries(data?.entries),
             steeringNote: toSteeringNote(data?.steeringNote),
           })
         } catch (error) {
-          notify(`report failed: ${error instanceof Error ? error.message : String(error)}`, "error")
+          if (!disposed && seq === reportRequestSeq && currentSessionID() === null) {
+            notify(`report failed: ${error instanceof Error ? error.message : String(error)}`, "error")
+          }
         }
       },
     }
@@ -1711,6 +1833,7 @@ export default Plugin.define({
       run: async () => {
         const sessionID = currentSessionID()
         if (sessionID === null) return
+        const seq = ++endpointRequestSeq
         // The capture lives in the SESSION's directory's plugin instance —
         // the hook records the reply where the session's requests run — and a
         // tab's session can live in a worktree. Routing the lookup to this
@@ -1723,6 +1846,7 @@ export default Plugin.define({
             { sessionID },
             sessionDirectory === undefined ? undefined : { location: { directory: sessionDirectory } },
           )
+          if (disposed || seq !== endpointRequestSeq || currentSessionID() !== sessionID) return
           const payload = report as
             | { capture?: unknown; endpointInfo?: unknown }
             | undefined
@@ -1762,10 +1886,12 @@ export default Plugin.define({
           }
           notify(lines.join("\n"))
         } catch (error) {
-          notify(
-            `endpoint lookup failed: ${error instanceof Error ? error.message : String(error)}`,
-            "error",
-          )
+          if (!disposed && seq === endpointRequestSeq && currentSessionID() === sessionID) {
+            notify(
+              `endpoint lookup failed: ${error instanceof Error ? error.message : String(error)}`,
+              "error",
+            )
+          }
         }
       },
     }
@@ -1781,10 +1907,25 @@ export default Plugin.define({
       bind: "alt+u",
       palette: true,
       run: async (input: string | undefined) => {
+        const sessionID = currentSessionID()
+        const seq = ++useBestRequestSeq
+        const sessionDirectory = sessionID === null ? undefined : sessionDirectoryOf(sessionID)
+        const defaultPriority = await readDefaultPriority(sessionDirectory)
+        if (disposed || seq !== useBestRequestSeq || currentSessionID() !== sessionID) return
+        const targetLocation = locationForSession(sessionID)
+        if (
+          sessionDirectory !== undefined &&
+          sessionDirectory !== here &&
+          context.data.location.model.list(targetLocation) === undefined
+        ) {
+          await context.data.location.model.sync(targetLocation).catch(() => {})
+          if (disposed || seq !== useBestRequestSeq || currentSessionID() !== sessionID) return
+        }
+        const views = aliasesForLocation(targetLocation)
         const decision = useBestDecision({
           argument: input ?? "",
-          defaultPriority: await readDefaultPriority(),
-          enabled: (p) => aliases().some((view) => view.priority === p && view.enabled),
+          defaultPriority,
+          enabled: (p) => views.some((view) => view.priority === p && view.enabled),
         })
         if (!decision.ok) {
           notify(decision.message, "error")
@@ -1944,14 +2085,16 @@ export default Plugin.define({
     return () => {
       disposed = true
       ++switchCheckSeq
+      ++picksRequestSeq
+      ++reportRequestSeq
+      ++endpointRequestSeq
+      ++useBestRequestSeq
       if (selectTimer !== undefined) {
         clearTimeout(selectTimer)
         selectTimer = undefined
       }
-      // Disarm whatever dialog is still armed FIRST: its pending frame
-      // reveal and modal keyboard must not outlive the plugin (the
-      // module-scope armedClose/armedReveal survive setup's cleanup
-      // otherwise).
+      // Disarm whatever dialog is still armed FIRST so its pending frame
+      // reveal, modal keyboard, and dialog surface do not survive cleanup.
       armedClose?.()
       if (resyncTimer !== undefined) clearInterval(resyncTimer)
       context.renderer.off("resize", onRendererResize)
