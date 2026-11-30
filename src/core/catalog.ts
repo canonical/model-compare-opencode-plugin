@@ -3,6 +3,7 @@
 // either source (vendored script or remote catalog) and projects them onto
 // the plugin's Catalog type. Validation only — ranking lives elsewhere.
 
+import { PRECISION_LADDER } from "./endpoint"
 import type {
   Catalog,
   ModelEntry,
@@ -14,13 +15,30 @@ import type {
 
 const PRIORITIES: readonly Priority[] = ["balanced", "price", "quality"]
 const SCORE_KEYS = ["quality", "price", "context", "age"] as const
+const ALIAS_IDS = new Set(["model-compare/balanced", "model-compare/price", "model-compare/quality"])
+
+export function isAliasId(id: string): boolean {
+  return ALIAS_IDS.has(id)
+}
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
 }
 
 function isNonEmptyStringList(value: unknown): value is string[] {
-  return Array.isArray(value) && value.length > 0 && value.every((id) => typeof id === "string")
+  return (
+    Array.isArray(value) &&
+    value.length > 0 &&
+    value.every((id) => typeof id === "string" && id !== "")
+  )
+}
+
+function isValidQuantizationList(value: unknown): value is string[] {
+  return (
+    Array.isArray(value) &&
+    value.length > 0 &&
+    value.every((q) => typeof q === "string" && Object.hasOwn(PRECISION_LADDER, q))
+  )
 }
 
 // The steering block (F-11/F-12): the raw upstream entry carries
@@ -47,7 +65,9 @@ function steer(raw: unknown): ModelEntry["steering"] {
     ignore: [...ignore],
     allow_fallbacks: fallbacks,
   }
-  if (isNonEmptyStringList(provider.quantizations)) steering.quantizations = [...provider.quantizations]
+  if (isValidQuantizationList(provider.quantizations)) {
+    steering.quantizations = [...provider.quantizations]
+  }
   return steering
 }
 
@@ -224,10 +244,20 @@ export function validateCatalog(
   // passes through as published.
   if (!Array.isArray(raw.models)) return { ok: false, reason: "models must be an array" }
   const models: ModelEntry[] = []
+  const seenModelIds = new Set<string>()
   for (let i = 0; i < raw.models.length; i++) {
     const entry = raw.models[i]
     if (!isObject(entry)) return { ok: false, reason: `models[${i}] must be an object` }
-    if (typeof entry.id !== "string") return { ok: false, reason: `models[${i}].id must be a string` }
+    if (typeof entry.id !== "string" || entry.id.trim() === "") {
+      return { ok: false, reason: `models[${i}].id must be a non-empty string` }
+    }
+    if (isAliasId(entry.id)) {
+      return { ok: false, reason: `models[${i}].id must not be a model-compare alias` }
+    }
+    if (seenModelIds.has(entry.id)) {
+      return { ok: false, reason: `models[${i}].id is a duplicate (${entry.id})` }
+    }
+    seenModelIds.add(entry.id)
     if (!isObject(entry.scores)) return { ok: false, reason: `models[${i}].scores must be an object` }
 
     const components = {} as Record<(typeof SCORE_KEYS)[number], number>
@@ -278,18 +308,9 @@ export function validateCatalog(
     // stays absent, present-but-invalid behaves as absent).
     const input = pricing.input_per_1m
     const output = pricing.output_per_1m
-    // The steering block projects (or reads as absent) per the steer() rules.
-    // The v6 quality_effort/reasoning fields project the same way: strip the
-    // raw keys before the spread so the camelCase projection is the only
-    // representation on the entry (a hostile block never survives verbatim).
-    const {
-      steering: _rawSteering,
-      quality_effort: _rawQualityEffort,
-      reasoning: _rawReasoning,
-      endpoints: _rawEndpoints,
-      default_precision: _rawDefaultPrecision,
-      ...passthrough
-    } = entry
+    // Project every ModelEntry and pricing field explicitly (L2): never spread
+    // raw `entry` or `pricing` objects, so a hostile catalogURL cannot smuggle
+    // arbitrary extra fields into storage or downstream objects.
     const steering = steer(entry.steering)
     const qualityEffort =
       typeof entry.quality_effort === "string" && entry.quality_effort !== "" ? entry.quality_effort : null
@@ -299,29 +320,29 @@ export function validateCatalog(
       typeof entry.default_precision === "string" && entry.default_precision !== ""
         ? entry.default_precision
         : null
+    const pricingOut: ModelEntry["pricing"] = {
+      blended_per_1m: blended,
+      ...(typeof input === "number" && Number.isFinite(input) ? { input_per_1m: input } : {}),
+      ...(typeof output === "number" && Number.isFinite(output) ? { output_per_1m: output } : {}),
+    }
     models.push({
-      ...passthrough,
       id: entry.id,
       name: entry.name,
-      pricing: {
-        ...pricing,
-        blended_per_1m: blended,
-        input_per_1m: typeof input === "number" && Number.isFinite(input) ? input : undefined,
-        output_per_1m: typeof output === "number" && Number.isFinite(output) ? output : undefined,
-      },
+      pricing: pricingOut,
       context: entry.context,
       scores: { ...components, overall },
       quality,
       qualityEffort,
-      reasoning,
-      steering,
+      ...(reasoning === undefined ? {} : { reasoning }),
+      ...(steering === undefined ? {} : { steering }),
       ...(endpoints === undefined ? {} : { endpoints }),
       defaultPrecision,
     })
   }
 
   // rankings: optional; when present, each known priority must map to an
-  // ordered list of model ids. Unknown priority keys are ignored.
+  // ordered list of unique model ids that exist in `models`. Unknown priority
+  // keys are ignored.
   const rankings: Partial<Record<Priority, string[]>> = {}
   if (raw.rankings !== undefined) {
     if (!isObject(raw.rankings)) return { ok: false, reason: "rankings must be an object" }
@@ -331,7 +352,25 @@ export function validateCatalog(
       if (!Array.isArray(list) || !list.every((id) => typeof id === "string")) {
         return { ok: false, reason: `rankings.${priority} must be an array of strings` }
       }
-      rankings[priority] = [...(list as string[])]
+      const seenRanked = new Set<string>()
+      const valid: string[] = []
+      for (const id of list as string[]) {
+        if (!seenModelIds.has(id)) {
+          return {
+            ok: false,
+            reason: `rankings.${priority} references unknown model id (${id})`,
+          }
+        }
+        if (seenRanked.has(id)) {
+          return {
+            ok: false,
+            reason: `rankings.${priority} contains duplicate model id (${id})`,
+          }
+        }
+        seenRanked.add(id)
+        valid.push(id)
+      }
+      rankings[priority] = valid
     }
   }
 

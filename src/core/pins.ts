@@ -145,11 +145,13 @@ export function resolve(input: ResolveInput): ResolveResult {
   // from the current catalog under the current effective weights (§7.4). A
   // challenger missing from the pool can't be scored, so it can't lead.
   const bestEntry = byId.get(best) ?? null
+  const bestScore = bestEntry === null ? Number.NaN : overallScore(bestEntry, eff.weights)
+  const pinScore = overallScore(pinEntry, eff.weights)
   const lead =
-    bestEntry === null
-      ? Number.NEGATIVE_INFINITY
-      : overallScore(bestEntry, eff.weights) - overallScore(pinEntry, eff.weights)
-  if (lead >= minLead) {
+    Number.isFinite(bestScore) && Number.isFinite(pinScore)
+      ? bestScore - pinScore
+      : Number.NEGATIVE_INFINITY
+  if (Number.isFinite(lead) && lead >= minLead) {
     notices.push(`pin switched: ${stored.id} → ${best}`)
     return adopt(best)
   }

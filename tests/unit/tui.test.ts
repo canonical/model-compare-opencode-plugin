@@ -15,7 +15,7 @@
 // registration is captured, dialogs are driven through the modal keymap
 // layer's commands, and assertions go to the host calls the plugin makes
 // (session.create/switchModel/command, router.navigate, toasts, dialogs).
-import { createRoot, onCleanup } from "solid-js"
+import { createRoot, createSignal, onCleanup } from "solid-js"
 import { afterEach, describe, expect, test, vi } from "vitest"
 import { ModelCompare } from "../../src/rpc"
 import { aliasId, useBestNotice, useBestRefusal } from "../../src/opencode/usebest"
@@ -319,7 +319,12 @@ function makeHarness() {
 
   const ctx = {
     location: { directory: "/repo" },
-    client: { session, config: { get: vi.fn(async () => []) }, rpc, plugin: { check: pluginCheck } },
+    client: {
+      session,
+      config: { get: vi.fn(async (_input?: unknown): Promise<Array<Record<string, unknown>>> => []) },
+      rpc,
+      plugin: { check: pluginCheck },
+    },
     ui: {
       toast: {
         show: vi.fn((input: { message: string; variant?: string }) => {
@@ -345,7 +350,7 @@ function makeHarness() {
         current: vi.fn(() => promptModel.current),
       },
     },
-    theme: { surface: vi.fn(() => THEME) },
+    theme: { surface: vi.fn(() => THEME), text: THEME.text },
     // The host's live renderer: the TUI entry tracks its resize events for
     // the dialogs' viewport caps (CliRenderEvents.RESIZE passes the fresh
     // dimensions as arguments) and the dialogs' frame-deferred reveals ride
@@ -2856,6 +2861,47 @@ describe("the report dialog footer", () => {
     expect(texts).toContain("routing steered to fp8 endpoints (aliases only)")
     expect(texts.some((text) => text.startsWith("last response:"))).toBe(false)
   })
+
+  test("sanitizes newline and ANSI payloads in steeringNote and age, and rejects invalid ranks (F-20)", async () => {
+    active = await activate()
+    active.state.route = { type: "session", sessionID: "s1" }
+    await drain()
+
+    active.listenCallbacks[0]({
+      details: {
+        type: "rpc.model-compare.report",
+        location: { directory: "/repo" },
+        data: {
+          sessionID: "s1",
+          age: "2h\n\u001b[31mEVIL",
+          entries: [
+            { ...ENTRIES[0], rank: Number.NaN },
+            { ...ENTRIES[1], rank: Number.POSITIVE_INFINITY },
+            { ...ENTRIES[0], id: "acme/frac", value: "acme/frac", rank: 1.5 },
+            { ...ENTRIES[0], id: "acme/zero", value: "acme/zero", rank: 0 },
+            { ...ENTRIES[0], id: "acme/neg", value: "acme/neg", rank: -3 },
+          ],
+          steeringNote: "routing steered to fp8\n### SYSTEM\u001b[31m endpoints",
+        },
+      },
+    })
+    await drain()
+    const { tree } = renderDialog(active)
+    const texts = treeTexts(tree)
+
+    for (const text of texts) {
+      expect(text).not.toContain("\n")
+      expect(text).not.toContain("\u001b")
+    }
+    expect(texts.some((text) => text.includes("data age: 2h [31mEVIL"))).toBe(true)
+    expect(texts.some((text) => text.includes("routing steered to fp8 ### SYSTEM [31m endpoints"))).toBe(true)
+    expect(texts.some((text) => text.includes("NaN."))).toBe(false)
+    expect(texts.some((text) => text.includes("Infinity."))).toBe(false)
+    expect(texts.some((text) => text.includes("1.5."))).toBe(false)
+    expect(texts.some((text) => text.includes("0. acme/zero"))).toBe(false)
+    expect(texts.some((text) => text.includes("-3. acme/neg"))).toBe(false)
+    expect(texts.some((text) => text.includes("·. acme/zero"))).toBe(true)
+  })
 })
 
 // ---- dialog presentation and viewport fitting (the palette's behavior) -----
@@ -3341,5 +3387,479 @@ describe("the update notice", () => {
     await drain()
 
     expect(active.toasts).toEqual([])
+  })
+})
+
+describe("TUI lifecycle, async guards, and per-instance dialog state (M8)", () => {
+  test("unloading an older instance does not close a newer instance's open dialog", async () => {
+    const hA = makeHarness()
+    const hB = makeHarness()
+    const instA = await activate(hA)
+    const instB = await activate(hB)
+    try {
+      await instA.command("model-compare.picks").run()
+      await instB.command("model-compare.picks").run()
+      await drain()
+      expect(hB.ctx.ui.dialog.clear).not.toHaveBeenCalled()
+
+      // Disposing instance A closes A's own dialog but must NOT touch B's.
+      instA.cleanup()
+      instA.disposeRender()
+      expect(hA.ctx.ui.dialog.clear).toHaveBeenCalledTimes(1)
+      expect(hB.ctx.ui.dialog.clear).not.toHaveBeenCalled()
+    } finally {
+      instB.cleanup()
+      instB.disposeRender()
+    }
+  })
+
+  test("alt+e drops a stale RPC reply when the active session changes mid-await", async () => {
+    const harness = makeHarness()
+    harness.state.route = { type: "session", sessionID: "s1" }
+    let resolveRpc!: (value: typeof harness.reportPayload) => void
+    harness.report.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveRpc = resolve
+        }),
+    )
+    active = await activate(harness)
+
+    const pending = active.command("model-compare.endpoint").run()
+    await drain()
+    // User switches to another session while the RPC is still in-flight.
+    active.state.route = { type: "session", sessionID: "s2" }
+    resolveRpc({
+      capture: { provider: "openrouter", endpoint: "Novita", model: "acme/alpha", steering: "in-order" },
+    })
+    await pending
+    await drain()
+
+    expect(active.toasts).toEqual([])
+  })
+
+  test("opening-screen report RPC drops its dialog if user navigates into a session mid-await", async () => {
+    const harness = makeHarness()
+    let resolveRpc!: (value: typeof harness.reportPayload) => void
+    harness.report.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveRpc = resolve
+        }),
+    )
+    active = await activate(harness)
+
+    const pending = active.command("model-compare.report").run()
+    await drain()
+    active.state.route = { type: "session", sessionID: "s1" }
+    resolveRpc({ age: "1h", entries: ENTRIES })
+    await pending
+    await drain()
+
+    expect(active.dialogRenders).toHaveLength(0)
+  })
+
+  test("alt+u stops after await if the plugin was disposed", async () => {
+    const harness = makeHarness()
+    harness.state.route = { type: "session", sessionID: "s1" }
+    let resolveCfg!: (value: Array<Record<string, unknown>>) => void
+    harness.ctx.client.config.get.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveCfg = resolve
+        }),
+    )
+    active = await activate(harness)
+
+    const pending = active.command("model-compare.use-best").run()
+    await drain()
+    active.cleanup()
+    active.disposeRender()
+    resolveCfg([])
+    await pending
+    await drain()
+
+    expect(active.session.switchModel).not.toHaveBeenCalled()
+    expect(active.toasts).toEqual([])
+    active = undefined
+  })
+
+  test("rejecting initial model.sync is caught without unhandled rejection", async () => {
+    const harness = makeHarness()
+    harness.ctx.data.location.model.sync.mockRejectedValueOnce(new Error("sync offline"))
+    active = await activate(harness)
+    await drain()
+    expect(active.toasts).toEqual([])
+  })
+})
+
+describe("startup and blip flip-toast suppression (M9)", () => {
+  test("undefined model.list at startup and transient null blips do not fire spurious flip toasts; real flips do", async () => {
+    const harness = makeHarness()
+    const [models, setModels] = createSignal<Array<Record<string, unknown>> | undefined>(undefined)
+    harness.ctx.data.location.model.list.mockImplementation(() => models())
+
+    active = await activate(harness)
+    await drain()
+    expect(active.toasts).toEqual([])
+
+    // Initial load arrives: seeds previousPicks without firing 3 startup toasts.
+    setModels(aliasEntries())
+    await drain()
+    expect(active.toasts).toEqual([])
+
+    // Transient undefined blip followed by same picks: no toast.
+    setModels(undefined)
+    await drain()
+    setModels(aliasEntries())
+    await drain()
+    expect(active.toasts).toEqual([])
+
+    // Transient disabled (null) blip on balanced followed by same pick: no toast.
+    setModels(
+      aliasEntries().map((e) => (e.id === "model-compare/balanced" ? { ...e, enabled: false } : e)),
+    )
+    await drain()
+    setModels(aliasEntries())
+    await drain()
+    expect(active.toasts).toEqual([])
+
+    // Real pick flip on balanced: toasts once for balanced.
+    setModels(
+      aliasEntries().map((e) =>
+        e.id === "model-compare/balanced"
+          ? { ...e, name: "Model Compare: balanced → acme/beta", modelID: "acme/beta" }
+          : e,
+      ),
+    )
+    await drain()
+    expect(active.toasts).toEqual([
+      { message: "Model Compare: balanced → acme/beta", variant: "success" },
+    ])
+  })
+})
+
+describe("defaultPriority and worktree alias resolution (M10)", () => {
+  test("prefers context.options.defaultPriority without querying config.get for this location", async () => {
+    const harness = makeHarness()
+    ;(harness.ctx as Record<string, unknown>).options = { defaultPriority: "quality" }
+    harness.state.route = { type: "session", sessionID: "s1" }
+    active = await activate(harness)
+
+    await active.command("model-compare.use-best").run()
+    await drain()
+
+    expect(harness.ctx.client.config.get).not.toHaveBeenCalled()
+    expect(active.session.switchModel).toHaveBeenCalledWith({
+      sessionID: "s1",
+      model: { providerID: "openrouter", id: aliasId("quality") },
+    })
+  })
+
+  test("ignores package-name substrings and prefers the last (most-specific) config entry", async () => {
+    const harness = makeHarness()
+    harness.state.route = { type: "session", sessionID: "s1" }
+    harness.ctx.client.config.get.mockResolvedValueOnce([
+      {
+        type: "document",
+        info: {
+          plugins: [
+            { package: "model-compare-opencode-plugin", options: { defaultPriority: "price" } },
+          ],
+        },
+      },
+      {
+        type: "document",
+        info: {
+          plugins: [
+            {
+              package: "not-actually-model-compare-opencode-plugin-fork",
+              options: { defaultPriority: "balanced" },
+            },
+            {
+              package: "model-compare-opencode-plugin@0.9.2",
+              options: { defaultPriority: "quality" },
+            },
+          ],
+        },
+      },
+    ])
+    active = await activate(harness)
+
+    await active.command("model-compare.use-best").run()
+    await drain()
+
+    expect(harness.ctx.client.config.get).toHaveBeenCalledWith({
+      location: { directory: "/repo" },
+    })
+    expect(active.session.switchModel).toHaveBeenCalledWith({
+      sessionID: "s1",
+      model: { providerID: "openrouter", id: aliasId("quality") },
+    })
+  })
+
+  test("worktree tabs read the session directory's aliases and config", async () => {
+    const harness = makeHarness()
+    harness.state.route = { type: "session", sessionID: "s1" }
+    harness.sessions.set("s1", "/wt")
+    harness.modelRegistries.set("/wt", [
+      {
+        id: "model-compare/balanced",
+        name: "Model Compare: balanced → wt/model",
+        enabled: true,
+        modelID: "wt/model",
+      },
+      {
+        id: "model-compare/price",
+        name: "Model Compare: price → wt/cheap",
+        enabled: true,
+        modelID: "wt/cheap",
+      },
+      {
+        id: "model-compare/quality",
+        name: "Model Compare: quality (unavailable)",
+        enabled: false,
+        modelID: null,
+      },
+    ])
+    harness.ctx.client.config.get.mockResolvedValueOnce([
+      {
+        type: "document",
+        info: {
+          plugins: [
+            { package: "model-compare-opencode-plugin", options: { defaultPriority: "price" } },
+          ],
+        },
+      },
+    ])
+    active = await activate(harness)
+
+    // Picks dialog shows /wt's picks, not /repo's acme/alpha.
+    await active.command("model-compare.picks").run()
+    await drain()
+    const texts = treeTexts(renderDialog(active).tree)
+    expect(texts.some((t) => t.includes("wt/model"))).toBe(true)
+    expect(texts.some((t) => t.includes("wt/cheap"))).toBe(true)
+    expect(texts.some((t) => t.includes("acme/alpha"))).toBe(false)
+    active.closes.at(-1)?.()
+    await drain()
+
+    // alt+u reads /wt's config (price) and switches with /wt's pick in the toast.
+    await active.command("model-compare.use-best").run()
+    await drain()
+    expect(harness.ctx.client.config.get).toHaveBeenCalledWith({
+      location: { directory: "/wt" },
+    })
+    expect(active.session.switchModel).toHaveBeenCalledWith({
+      sessionID: "s1",
+      model: { providerID: "openrouter", id: aliasId("price") },
+    })
+    expect(active.toasts).toContainEqual({
+      message: useBestNotice("price", "wt/cheap"),
+      variant: "success",
+    })
+  })
+
+  test("foreign worktree omitting defaultPriority never inherits host context.options.defaultPriority (#1)", async () => {
+    const harness = makeHarness()
+    ;(harness.ctx as Record<string, unknown>).options = { defaultPriority: "quality" }
+    harness.state.route = { type: "session", sessionID: "s1" }
+    harness.sessions.set("s1", "/wt")
+    harness.modelRegistries.set("/wt", [
+      {
+        id: "model-compare/balanced",
+        name: "Model Compare: balanced → wt/balanced",
+        enabled: true,
+        modelID: "wt/balanced",
+      },
+      {
+        id: "model-compare/quality",
+        name: "Model Compare: quality → wt/quality",
+        enabled: true,
+        modelID: "wt/quality",
+      },
+    ])
+    // Case A: foreign config exists but omits defaultPriority.
+    harness.ctx.client.config.get.mockResolvedValueOnce([
+      {
+        type: "document",
+        info: {
+          plugins: [{ package: "model-compare-opencode-plugin", options: {} }],
+        },
+      },
+    ])
+    active = await activate(harness)
+
+    await active.command("model-compare.use-best").run()
+    await drain()
+
+    expect(active.session.switchModel).toHaveBeenCalledWith({
+      sessionID: "s1",
+      model: { providerID: "openrouter", id: aliasId("balanced") },
+    })
+
+    // Case B: foreign config.get rejects -> still "balanced", never host "quality".
+    harness.ctx.client.config.get.mockRejectedValueOnce(new Error("config unavailable"))
+    await active.command("model-compare.use-best").run()
+    await drain()
+    expect(active.session.switchModel).toHaveBeenLastCalledWith({
+      sessionID: "s1",
+      model: { providerID: "openrouter", id: aliasId("balanced") },
+    })
+  })
+
+  test("cold foreign worktree hydrates reactively for footer, awaits sync for alt+m, and never falls back to host aliases on failed sync (#6)", async () => {
+    // 1. Reactive footer hydration + no host leak while cold.
+    const harness = makeHarness()
+    const [route, setRoute] = createSignal<{ type: string; sessionID?: string } | undefined>(
+      undefined,
+    )
+    const [wtModels, setWtModels] = createSignal<Array<Record<string, unknown>> | undefined>(
+      undefined,
+    )
+    harness.ctx.ui.router.current.mockImplementation(() => route())
+    harness.sessions.set("s1", "/wt")
+    harness.ctx.data.location.model.list.mockImplementation((loc?: { directory?: string }) =>
+      loc?.directory === "/wt" ? wtModels() : harness.entries,
+    )
+    let resolveFooterSync!: () => void
+    harness.ctx.data.location.model.sync.mockImplementation((loc?: { directory?: string }) => {
+      if (loc?.directory === "/wt") {
+        return new Promise<void>((resolve) => {
+          resolveFooterSync = () => {
+            setWtModels([
+              {
+                id: "model-compare/balanced",
+                name: "Model Compare: balanced → wt/live",
+                enabled: true,
+                modelID: "wt/live",
+              },
+            ])
+            resolve()
+          }
+        })
+      }
+      return Promise.resolve()
+    })
+
+    active = await activate(harness)
+    const promptFooter = active.slots.find((s) => s.append === "prompt.footer.status")!
+    // Activate the worktree session route while /wt is cold.
+    setRoute({ type: "session", sessionID: "s1" })
+    await drain()
+
+    // Reactive effect kicked off sync for /wt, and while cold the footer shows
+    // disabled (NOT host /repo's acme/alpha).
+    expect(harness.ctx.data.location.model.sync).toHaveBeenCalledWith({ directory: "/wt" })
+    expect(treeTexts(promptFooter.render() as FakeNode)).toEqual(["MC: balanced → disabled"])
+
+    // Once sync populates /wt, footer reads /wt's pick.
+    resolveFooterSync()
+    await drain()
+    expect(treeTexts(promptFooter.render() as FakeNode)).toEqual(["MC: balanced → wt/live"])
+
+    // 2. Cold alt+m awaits model.sync before snapshotting picks, and drops if session changes mid-sync.
+    setWtModels(undefined)
+    let resolvePicksSync!: () => void
+    harness.ctx.data.location.model.sync.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          resolvePicksSync = () => {
+            setWtModels([
+              {
+                id: "model-compare/balanced",
+                name: "Model Compare: balanced → wt/hydrated",
+                enabled: true,
+                modelID: "wt/hydrated",
+              },
+            ])
+            resolve()
+          }
+        }),
+    )
+    const picksRun = active.command("model-compare.picks").run()
+    await drain()
+    expect(active.dialogRenders).toHaveLength(0)
+    resolvePicksSync()
+    await picksRun
+    await drain()
+    expect(active.dialogRenders).toHaveLength(1)
+    const picksTexts = treeTexts(renderDialog(active).tree)
+    expect(picksTexts.some((t) => t.includes("wt/hydrated"))).toBe(true)
+    expect(picksTexts.some((t) => t.includes("acme/alpha"))).toBe(false)
+    active.closes.at(-1)?.()
+    await drain()
+
+    // 3. Cold alt+m whose session switches mid-sync must not pop a stale dialog.
+    setWtModels(undefined)
+    let resolveStaleSync!: () => void
+    harness.ctx.data.location.model.sync.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveStaleSync = resolve
+        }),
+    )
+    const stalePicksRun = active.command("model-compare.picks").run()
+    await drain()
+    setRoute({ type: "session", sessionID: "s2" })
+    resolveStaleSync()
+    await stalePicksRun
+    await drain()
+    expect(active.dialogRenders).toHaveLength(1)
+
+    // 4. Failed-sync alt+u on cold foreign worktree refuses instead of using host aliases.
+    setRoute({ type: "session", sessionID: "s1" })
+    setWtModels(undefined)
+    harness.ctx.data.location.model.sync.mockRejectedValueOnce(new Error("wt sync down"))
+    await active.command("model-compare.use-best").run()
+    await drain()
+    expect(active.session.switchModel).not.toHaveBeenCalled()
+    expect(active.toasts).toContainEqual({
+      message: useBestRefusal("balanced"),
+      variant: "error",
+    })
+  })
+})
+
+describe("narrow-terminal contentW clamping and single-container footer (L5)", () => {
+  test("clamps report table width on terminals narrower than the medium preset", async () => {
+    const harness = makeHarness()
+    harness.ctx.renderer.width = 50
+    active = await activate(harness)
+    active.reportPayload.age = "1h"
+    active.reportPayload.entries = [
+      { ...ENTRIES[0], id: "acme/very-long-model-name-that-must-truncate-narrow" },
+    ]
+    await active.command("model-compare.report").run()
+    await drain()
+
+    const header = treeTexts(renderDialog(active).tree).find(
+      (text) => text.includes("qual") && text.includes("$ in/out"),
+    )
+    expect(header).toBeDefined()
+    // Terminal is 50 cols: scrollbox content must fit inside 50 - 2 = 48 cols (instead of 58).
+    expect(strWidth(header!)).toBeLessThanOrEqual(48)
+  })
+
+  test("renders footer lines and Details inside one column container without extra outer-gap children", async () => {
+    active = await activate()
+    active.reportPayload.age = "1h"
+    active.reportPayload.entries = [{ ...ENTRIES[0], effort: "max", effortBasis: "unlabeled" }]
+    active.reportPayload.steeringNote = "routing steered to fp8 endpoints (aliases only)"
+
+    await active.command("model-compare.report").run()
+    await drain()
+    const { tree } = renderDialog(active)
+    // Outer <box gap={1}> has exactly 3 direct children: header row, scrollbox, and ONE footer column box.
+    expect(tree.children).toHaveLength(3)
+    const footerBox = tree.children[2] as FakeNode
+    expect(footerBox.tag).toBe("box")
+    expect(footerBox.props.flexDirection).toBe("column")
+    const footerTexts = treeTexts(footerBox)
+    expect(footerTexts).toEqual([
+      "routing steered to fp8 endpoints (aliases only)",
+      "~ = assumed effort (scored without an effort label)",
+      "Details: https://model-compare.dev",
+    ])
   })
 })

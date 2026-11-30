@@ -19,7 +19,7 @@ type CanaryResult = { ok: true; models: number } | { ok: false; reason: string }
 
 const VENDOR_SCRIPT = "vendor/model_compare.py"
 const UPSTREAM_META = "vendor/UPSTREAM.json"
-// Recorded at v0.7.0 (schema v6); v6 stayed additive through v0.7.12, so
+// Recorded at v0.7.0 (schema v6); v6 stayed additive through v0.7.13, so
 // this remains the contract fixture.
 const TAGGED_FIXTURE = "fixtures/catalog-v0.7.0.json"
 const PRIORITIES: Priority[] = ["balanced", "price", "quality"]
@@ -355,7 +355,7 @@ doc = mc.build_catalog(
 print(json.dumps(doc))
 `
 
-test("offline build_catalog() with v0.7.3–v0.7.12 features passes validateCatalog, validateStoredCatalog, checkCanary, and score parity", async () => {
+test("offline build_catalog() with v0.7.3–v0.7.13 features passes validateCatalog, validateStoredCatalog, checkCanary, and score parity", async () => {
   const { code, stdout, stderr } = await new Promise<{
     code: number | null
     stdout: string
@@ -381,7 +381,7 @@ test("offline build_catalog() with v0.7.3–v0.7.12 features passes validateCata
   }
   expect(emitted.schema_version).toBe(6)
 
-  // Verify the v0.7.3–v0.7.12 fields were actually produced by the vendored script.
+  // Verify the v0.7.3–v0.7.13 fields were actually produced by the vendored script.
   const scored = emitted.models.find((m) => m.id === "acme/reasoner-pro")
   const unlabeled = emitted.models.find((m) => m.id === "z-ai/glm-unlabeled")
   expect(scored).toBeDefined()

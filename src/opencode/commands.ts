@@ -111,9 +111,14 @@ export function steeringNote(
       pick === undefined || pick.id === null ? undefined : byId.get(pick.id)?.steering
     const quants = steering?.quantizations
     if (quants === undefined) return null
-    for (const quant of quants) if (!union.includes(quant)) union.push(quant)
+    for (const quant of quants) {
+      const clean = sanitizeCatalogText(quant)
+      if (clean !== "" && !union.includes(clean)) union.push(clean)
+    }
   }
-  return union.length === 0 ? null : `routing steered to ${union.join(", ")} endpoints (aliases only)`
+  return union.length === 0
+    ? null
+    : sanitizeCatalogText(`routing steered to ${union.join(", ")} endpoints (aliases only)`)
 }
 
 // The transcript report footer's last-response line (transcript-only: feeds
@@ -240,7 +245,12 @@ export function formatReport(
       const value =
         model === undefined ? null : weights ? overallScore(model, weights) : model.scores.overall[p]
       const score = value === null ? "-" : value.toFixed(3)
-      const marker = pick?.id === id ? " ← current pick" : ""
+      const marker =
+        pick?.id === id
+          ? pick.fromFallback
+            ? " ← current pick (fallback)"
+            : " ← current pick"
+          : ""
       lines.push(
         `${index + 1}. ${sanitizeCatalogText(id)} (${score})${reasoningSuffix(model)}${alternativeSuffix(model)}${marker}`,
       )

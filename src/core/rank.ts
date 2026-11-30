@@ -24,6 +24,44 @@ function sumOf(w: Weights): number {
   return w.quality + w.price + w.context + w.age
 }
 
+// Normalizes a non-negative weight vector to sum 1 without overflowing when
+// individual components are near Number.MAX_VALUE (e.g. 1e308 overrides).
+// Already-normalized maps (|sum - 1| <= 1e-12) are returned verbatim so
+// floating-point noise never perturbs existing pin-key hashes.
+function normalizeWeights(w: Weights): { weights: Weights; zeroSum: boolean } {
+  const maxVal = Math.max(w.quality, w.price, w.context, w.age)
+  if (!Number.isFinite(maxVal) || maxVal <= 0) {
+    return { weights: { quality: 0, price: 0, context: 0, age: 0 }, zeroSum: true }
+  }
+  const total = sumOf(w)
+  if (Number.isFinite(total) && total > 0) {
+    if (Math.abs(total - 1) <= 1e-12) return { weights: { ...w }, zeroSum: false }
+    return {
+      weights: {
+        quality: w.quality / total,
+        price: w.price / total,
+        context: w.context / total,
+        age: w.age / total,
+      },
+      zeroSum: false,
+    }
+  }
+  const sq = w.quality / maxVal
+  const sp = w.price / maxVal
+  const sc = w.context / maxVal
+  const sa = w.age / maxVal
+  const scaledTotal = sq + sp + sc + sa
+  return {
+    weights: {
+      quality: sq / scaledTotal,
+      price: sp / scaledTotal,
+      context: sc / scaledTotal,
+      age: sa / scaledTotal,
+    },
+    zeroSum: false,
+  }
+}
+
 export function effectiveWeights(
   catalog: Catalog,
   p: Priority,
@@ -38,7 +76,7 @@ export function effectiveWeights(
   // removes a key entirely when no candidate has that data (design §5).
   const hasParametersWeights = Object.keys(catalog.weights).length > 0
   const published = hasParametersWeights ? (catalog.weights[p] ?? {}) : undefined
-  const base: Weights = published
+  const rawBase: Weights = published
     ? {
         quality: published.quality ?? 0,
         price: published.price ?? 0,
@@ -46,20 +84,28 @@ export function effectiveWeights(
         age: published.age ?? 0,
       }
     : { ...DEFAULT_WEIGHTS[p] }
+  const normalizedBase = normalizeWeights(rawBase)
 
   if (!override) {
-    return { weights: base, usedOverride: false, applied: false, zeroSum: sumOf(base) === 0, warnings }
+    return {
+      weights: normalizedBase.weights,
+      usedOverride: false,
+      applied: false,
+      zeroSum: normalizedBase.zeroSum,
+      warnings,
+    }
   }
 
   // Replace the keys the user set. When a published map exists for this
   // priority, a key it lacks (the no-data signal) is ignored with a
   // warning; the other keys apply. With no published map at all (no
   // `parameters.weights`), every override key applies to the DEFAULT base.
-  const merged: Weights = { ...base }
+  const merged: Weights = { ...normalizedBase.weights }
   let applied = false
   for (const key of WEIGHT_KEYS) {
     const value = override[key]
     if (value === undefined) continue
+    if (!Number.isFinite(value) || value < 0) continue
     if (published && published[key] === undefined) {
       warnings.push(
         `ignoring ${key} weight override: the catalog's ${p} weights have no ${key} key (no data for it)`,
@@ -70,19 +116,19 @@ export function effectiveWeights(
     applied = true
   }
 
-  const total = sumOf(merged)
-  if (total === 0) {
+  const normalizedMerged = normalizeWeights(merged)
+  if (normalizedMerged.zeroSum) {
     // Runtime zero-sum (design §6): the merged map is a config error the
-    // schema can't catch; use the published (or DEFAULT) weights instead.
-    return { weights: base, usedOverride: true, applied, zeroSum: true, warnings }
+    // schema can't catch; use the normalized published (or DEFAULT) weights instead.
+    return {
+      weights: normalizedBase.weights,
+      usedOverride: true,
+      applied,
+      zeroSum: true,
+      warnings,
+    }
   }
-  const weights = {
-    quality: merged.quality / total,
-    price: merged.price / total,
-    context: merged.context / total,
-    age: merged.age / total,
-  }
-  return { weights, usedOverride: true, applied, zeroSum: false, warnings }
+  return { weights: normalizedMerged.weights, usedOverride: true, applied, zeroSum: false, warnings }
 }
 
 export function overallScore(entry: ModelEntry, w: Weights): number {
@@ -95,17 +141,29 @@ export function overallScore(entry: ModelEntry, w: Weights): number {
   )
 }
 
+function finiteDesc(value: number): number {
+  return Number.isFinite(value) ? value : Number.NEGATIVE_INFINITY
+}
+
+function finiteAsc(value: number): number {
+  return Number.isFinite(value) ? value : Number.POSITIVE_INFINITY
+}
+
 // Every plugin-side ordering sorts by (-score, -(quality ?? 0),
 // pricing.blended_per_1m ascending, id ascending), mirroring upstream's
-// ranking_key (design §6).
+// ranking_key (design §6). Comparisons avoid subtraction so non-finite or
+// huge finite values never produce NaN.
 function byRankingKey(score: (m: ModelEntry) => number): (a: ModelEntry, b: ModelEntry) => number {
   return (a, b) => {
-    const byScore = score(b) - score(a)
-    if (byScore !== 0) return byScore
-    const byQuality = (b.quality ?? 0) - (a.quality ?? 0)
-    if (byQuality !== 0) return byQuality
-    const byPrice = a.pricing.blended_per_1m - b.pricing.blended_per_1m
-    if (byPrice !== 0) return byPrice
+    const sa = finiteDesc(score(a))
+    const sb = finiteDesc(score(b))
+    if (sa !== sb) return sb > sa ? 1 : -1
+    const qa = finiteDesc(a.quality ?? 0)
+    const qb = finiteDesc(b.quality ?? 0)
+    if (qa !== qb) return qb > qa ? 1 : -1
+    const pa = finiteAsc(a.pricing.blended_per_1m)
+    const pb = finiteAsc(b.pricing.blended_per_1m)
+    if (pa !== pb) return pa < pb ? -1 : 1
     return a.id < b.id ? -1 : a.id > b.id ? 1 : 0
   }
 }
@@ -121,7 +179,18 @@ export function rankModels(
 ): { ids: string[]; usedFallbackWeights: boolean } {
   if (!override) {
     const published = catalog.rankings[p]
-    if (published) return { ids: [...published], usedFallbackWeights: false }
+    if (published) {
+      const modelIds = new Set(catalog.models.map((m) => m.id))
+      const seen = new Set<string>()
+      const valid: string[] = []
+      for (const id of published) {
+        if (modelIds.has(id) && !seen.has(id)) {
+          seen.add(id)
+          valid.push(id)
+        }
+      }
+      return { ids: valid, usedFallbackWeights: false }
+    }
     // No published ranking: sort by the published overall score (design §6).
     return { ids: rankBy(catalog.models, (m) => m.scores.overall[p]), usedFallbackWeights: false }
   }

@@ -11,32 +11,63 @@
 
 import { createHash } from "node:crypto"
 import { readFileSync, writeFileSync } from "node:fs"
+import { fetchHttps } from "./lib/https-fetch.mjs"
 import { invokedDirectly } from "./lib/invoked-directly.mjs"
 
 const REPO = "canonical/model-compare"
 const SCRIPT_NAME = "model_compare.py"
 const VENDOR_FILE = "vendor/model_compare.py"
 const META_FILE = "vendor/UPSTREAM.json"
+const SHA_RE = /^[0-9a-f]{40}$/i
 
 const sha256 = (buf) => createHash("sha256").update(buf).digest("hex")
-const rawURL = (ref, file) => `https://raw.githubusercontent.com/${REPO}/${ref}/${file}`
+const rawURL = (ref, file) => `https://raw.githubusercontent.com/${REPO}/${encodeURIComponent(ref)}/${file}`
 
-async function fetchOK(url, what) {
-  const res = await fetch(url)
-  // Same policy as src/sources/remote.ts: never accept a body that traveled
-  // over plaintext, wherever a redirect chain happens to land.
-  if (!res.url.startsWith("https://")) {
-    throw new Error(`fetching ${what}: landed on non-https (${res.url}); refusing the body`)
+// Strict tag validation (L7): rejects path traversal (".."), slashes, query/
+// fragment injection, whitespace, or leading dashes/dots before building URLs.
+export function validateTag(tag) {
+  if (
+    typeof tag !== "string" ||
+    tag.length === 0 ||
+    tag.startsWith("-") ||
+    tag.startsWith(".") ||
+    tag.includes("..") ||
+    !/^[A-Za-z0-9._-]+$/.test(tag)
+  ) {
+    throw new Error(`invalid tag ${JSON.stringify(tag)}`)
   }
-  if (!res.ok) throw new Error(`fetching ${what}: HTTP ${res.status} for ${url}`)
+  return tag
+}
+
+export async function fetchOK(url, what, opts = {}) {
+  const res = await fetchHttps(url, `fetching ${what}`, opts)
+  if (!res.ok) {
+    await res.body?.cancel().catch(() => {})
+    throw new Error(`fetching ${what}: HTTP ${res.status} for ${url}`)
+  }
   return res
 }
 
 // Annotated tags point at a tag object; dereference until we hold the commit sha.
 async function resolveCommit(tag) {
-  let ref = await (await fetchOK(`https://api.github.com/repos/${REPO}/git/refs/tags/${tag}`, `ref ${tag}`)).json()
+  const safeTag = validateTag(tag)
+  let ref = await (
+    await fetchOK(
+      `https://api.github.com/repos/${REPO}/git/refs/tags/${encodeURIComponent(safeTag)}`,
+      `ref ${safeTag}`,
+    )
+  ).json()
   while (ref.object.type !== "commit") {
-    ref = await (await fetchOK(`https://api.github.com/repos/${REPO}/git/tags/${ref.object.sha}`, "tag object")).json()
+    const sha = ref.object.sha
+    if (typeof sha !== "string" || !SHA_RE.test(sha)) {
+      throw new Error(`unexpected tag object sha: ${JSON.stringify(sha)}`)
+    }
+    ref = await (
+      await fetchOK(`https://api.github.com/repos/${REPO}/git/tags/${encodeURIComponent(sha)}`, "tag object")
+    ).json()
+  }
+  if (typeof ref.object.sha !== "string" || !SHA_RE.test(ref.object.sha)) {
+    throw new Error(`unexpected commit sha: ${JSON.stringify(ref.object.sha)}`)
   }
   return ref.object.sha
 }
@@ -111,11 +142,9 @@ async function sync(tag) {
   writeFileSync(VENDOR_FILE, body)
   writeFileSync(META_FILE, `${JSON.stringify({ repo: REPO, tag, commit, sha256: current }, null, 2)}\n`)
 
-  const changelog = await fetch(rawURL(commit, "CHANGELOG.md"))
-  if (!changelog.url.startsWith("https://")) {
-    throw new Error(`CHANGELOG fetch landed on non-https (${changelog.url}); refusing the body`)
-  }
+  const changelog = await fetchHttps(rawURL(commit, "CHANGELOG.md"), "CHANGELOG fetch")
   if (!changelog.ok) {
+    await changelog.body?.cancel().catch(() => {})
     console.log(`no CHANGELOG.md at ${tag} (HTTP ${changelog.status})`)
     return
   }

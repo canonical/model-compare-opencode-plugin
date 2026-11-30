@@ -11,7 +11,9 @@
 // but invalid warns. `fallback` and `scriptPath` additionally accept explicit
 // `null` as a valid "unset" (their §3 rows list `null` as legal).
 
+import { isAliasId } from "./core/catalog"
 import type { Priority, Weights } from "./core/types"
+import { validateRemoteUrl } from "./sources/remote"
 
 export type Config = {
   source: "auto" | "local" | "remote"
@@ -83,21 +85,28 @@ export function parseConfig(raw: unknown): { config: Config; warnings: string[] 
     }
   }
 
-  // fallback — "openrouter/<id>" with a non-empty, "#"-free remainder (§3),
-  // or unset. Explicit null counts as unset.
+  // fallback — "openrouter/<id>" with a non-empty, non-whitespace, "#"-free
+  // concrete model remainder (§3), or unset. Explicit null counts as unset.
+  // The plugin's own alias refs are rejected so an alias can never point at
+  // itself or another model-compare alias.
   let fallback: string | null = null
   const rawFallback = o.fallback
   if (rawFallback !== undefined && rawFallback !== null) {
+    const remainder =
+      typeof rawFallback === "string" && rawFallback.startsWith(FALLBACK_PREFIX)
+        ? rawFallback.slice(FALLBACK_PREFIX.length)
+        : ""
     if (
       typeof rawFallback === "string" &&
       rawFallback.startsWith(FALLBACK_PREFIX) &&
-      rawFallback.length > FALLBACK_PREFIX.length &&
-      !rawFallback.includes("#")
+      remainder.trim().length > 0 &&
+      !rawFallback.includes("#") &&
+      !isAliasId(remainder.trim())
     ) {
       fallback = rawFallback
     } else {
       warnings.push(
-        `invalid fallback: ${shown(rawFallback)} is not "openrouter/<model-id>"; treating it as unset`,
+        `invalid fallback: ${shown(rawFallback)} is not a concrete "openrouter/<model-id>"; treating it as unset`,
       )
     }
   }
@@ -167,28 +176,38 @@ export function parseConfig(raw: unknown): { config: Config; warnings: string[] 
     }
   }
 
-  // catalogURL — an "https://" URL; anything else gets the published catalog.
+  // catalogURL — a valid public "https://" URL without credentials or
+  // loopback/private/link-local targets; anything else gets the published catalog.
   let catalogURL = DEFAULT_CATALOG_URL
   if (o.catalogURL !== undefined) {
     const v = o.catalogURL
-    if (typeof v === "string" && v.startsWith("https://")) {
+    const checked = typeof v === "string" ? validateRemoteUrl(v) : null
+    if (typeof v === "string" && checked !== null && checked.ok) {
       catalogURL = v
     } else {
+      const detail = checked !== null && !checked.ok ? ` (${checked.reason})` : ""
       warnings.push(
-        `invalid catalogURL: ${shown(v)} is not an "https://" URL; using the published catalog`,
+        `invalid catalogURL: ${shown(v)} is not a valid public "https://" URL${detail}; using the published catalog`,
       )
     }
   }
 
-  // scriptPath — a non-empty string, or unset/null for the vendored copy.
+  // scriptPath — a non-empty file path without NUL bytes or a leading "-"
+  // (which python3 would treat as an interpreter option or stdin), or
+  // unset/null for the vendored copy.
   let scriptPath: string | null = null
   const rawScriptPath = o.scriptPath
   if (rawScriptPath !== undefined && rawScriptPath !== null) {
-    if (typeof rawScriptPath === "string" && rawScriptPath.length > 0) {
+    if (
+      typeof rawScriptPath === "string" &&
+      rawScriptPath.trim().length > 0 &&
+      !rawScriptPath.includes("\0") &&
+      !rawScriptPath.startsWith("-")
+    ) {
       scriptPath = rawScriptPath
     } else {
       warnings.push(
-        `invalid scriptPath: ${shown(rawScriptPath)} is not a non-empty string; using the vendored copy`,
+        `invalid scriptPath: ${shown(rawScriptPath)} is not a valid file path; using the vendored copy`,
       )
     }
   }

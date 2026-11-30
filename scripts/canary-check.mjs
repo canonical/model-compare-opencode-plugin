@@ -21,7 +21,7 @@
 // Exit 0 prints a one-line summary; exit 1 prints the first reason found.
 
 import { readFileSync } from "node:fs"
-import { pathToFileURL } from "node:url"
+import { invokedDirectly } from "./lib/invoked-directly.mjs"
 
 export const EXPECTED_SCHEMA_VERSION = 6
 
@@ -238,4 +238,4 @@ function main() {
   )
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main()
+if (invokedDirectly(import.meta.url, process.argv[1])) main()

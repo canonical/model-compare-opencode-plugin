@@ -16,8 +16,9 @@
 
 import { Plugin } from "@opencode/plugin"
 import { parseConfig } from "./config"
-import { pinKey, type Pin } from "./core/pins"
-import { effectiveWeights, rankModels } from "./core/rank"
+import { isAliasId } from "./core/catalog"
+import type { Pin } from "./core/pins"
+import { rankModels } from "./core/rank"
 import type {
   CapturePayload,
   Catalog,
@@ -47,12 +48,13 @@ import {
 import { ModelCompare } from "./rpc"
 import { planAlias, type AliasTarget } from "./opencode/aliases"
 import { guardDecision, parseAliasRef, type ModelRef } from "./opencode/guard"
-import { readNewestCachedDoc, readRecord, type Storage } from "./opencode/storage"
+import { readNewestCachedDoc, type Storage } from "./opencode/storage"
 import { acquire, cacheIdentities } from "./sources"
 import {
   REFRESH_MS,
   adoptPlan,
   createTick,
+  readPinsForDoc,
   runnableSet,
   warnDisabledAliases,
 } from "./opencode/refresh"
@@ -96,6 +98,29 @@ function bodyModelOf(body: unknown): string | undefined {
 // plus one data event in the spike's observations) always fits.
 const PEEK_MAX_BYTES = 4096
 const EFFORT_BODY_MAX_BYTES = 256 * 1024
+export const SESSION_MAP_CAP = 512
+
+// Bounded LRU helper over a null-prototype Record (L3): preserves existing
+// Record property access while capping memory on long-lived servers.
+function createBoundedRecord<V>(target: Record<string, V>, cap = SESSION_MAP_CAP) {
+  const order = new Set<string>()
+  return {
+    set(key: string, value: V): void {
+      if (order.has(key)) order.delete(key)
+      order.add(key)
+      target[key] = value
+      while (order.size > cap) {
+        const oldest = order.values().next().value as string
+        order.delete(oldest)
+        delete target[oldest]
+      }
+    },
+    delete(key: string): void {
+      order.delete(key)
+      delete target[key]
+    },
+  }
+}
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -390,20 +415,6 @@ export type WireState = {
   cannotSteerToasted: Record<string, boolean>
 }
 
-// readRecord only guarantees a v=1 object; the pin fields are checked so a
-// garbage record warns and is ignored instead of poisoning resolution (§7.2).
-// The id must be non-empty and `since` a FINITE number — JSON.parse("1e999")
-// and hand-edited records can carry Infinity, which would make every
-// pin-expiry comparison (now - since) NaN.
-function isValidPin(value: Pin): boolean {
-  return (
-    typeof value.id === "string" &&
-    value.id !== "" &&
-    typeof value.since === "number" &&
-    Number.isFinite(value.since)
-  )
-}
-
 // ---- the alias transform (design §8) ---------------------------------------
 
 // The applier: computes each alias's plan from the captured state and copies
@@ -417,7 +428,10 @@ function applyAliases(state: WireState, editor: AliasEditor): void {
     // The editor's concrete definition doubles as the presence proof for the
     // plan: planAlias only checks for undefined (it never reads model
     // internals — the applier does, below).
-    const source = target.id === null ? undefined : editor.get(ALIAS_PROVIDER, target.id)
+    const source =
+      target.id === null || isAliasId(target.id)
+        ? undefined
+        : editor.get(ALIAS_PROVIDER, target.id)
     // The concrete editor model is the presence proof; the display name
     // carries only the pick (OpenCode renders the selected variant itself).
     const plan = planAlias(p, target, source as unknown as ModelEntry | undefined)
@@ -477,6 +491,11 @@ export async function wire(ctx: PluginCtx, deps: WireDeps = {}): Promise<() => v
     applied: new WeakMap<Request, { order: string[] | null; effort: string | null }>(),
     cannotSteerToasted: Object.create(null) as Record<string, boolean>,
   }
+  const lastRepliesMap = createBoundedRecord(state.lastReplies)
+  const replySeqMap = createBoundedRecord(state.replySeq)
+  const cannotSteerMap = createBoundedRecord(state.cannotSteerToasted)
+  const resolvedModels = Object.create(null) as Record<string, { seq: number; model: string }>
+  const resolvedModelsMap = createBoundedRecord(resolvedModels)
   // Test seam: hand the live state object out BEFORE any registration can
   // mutate it — the reference never changes, only its contents do.
   deps.onState?.(state)
@@ -492,23 +511,22 @@ export async function wire(ctx: PluginCtx, deps: WireDeps = {}): Promise<() => v
   // The seed is the §9 chain WITHOUT a fresh catalog — the same resolution
   // the tick falls back to when a refresh fails (planPicks with doc: null):
   // stored pin if runnable → configured fallback if runnable → disabled.
+  let cached: Sourced | null = null
   try {
-    const cached = await readNewestCachedDoc(ctx.storage, cacheIdentities(config))
+    cached = await readNewestCachedDoc(ctx.storage, cacheIdentities(config))
     if (cached !== null) {
       // Warm start: read the pins — keyed by the effective weights of the
       // cached document, since without fresh ranking the weights are
       // unknowable.
       state.sourced = cached
-      for (const p of PRIORITIES) {
-        const key = pinKey(p, effectiveWeights(cached.doc, p, config.weights[p]).weights)
-        const record = await readRecord<Pin>(ctx.storage, key, 1)
-        if (record !== null && !isValidPin(record)) {
-          console.warn("[model-compare]", `corrupt pin record for ${p} (${key}); ignoring it`)
-          continue
-        }
-        if (record !== null) state.pins[p] = record
-      }
+      state.pins = await readPinsForDoc(ctx.storage, cached.doc, config)
     }
+  } catch (error) {
+    // Transient storage errors degrade to cold-start fallback resolution rather
+    // than aborting startup before options.fallback can run (L6).
+    console.error("[model-compare]", error)
+  }
+  try {
     // The runnable set is only needed when something could use it.
     const needsRunnable = Object.keys(state.pins).length > 0 || config.fallback !== null
     const runnable = needsRunnable ? await runnableSet(ctx) : new Set<string>()
@@ -538,7 +556,7 @@ export async function wire(ctx: PluginCtx, deps: WireDeps = {}): Promise<() => v
       }
     }
   } catch (error) {
-    // Storage problems degrade to the disabled state, never break setup (§9).
+    // Model-list problems degrade to the disabled state, never break setup (§9).
     console.error("[model-compare]", error)
   }
 
@@ -568,12 +586,25 @@ export async function wire(ctx: PluginCtx, deps: WireDeps = {}): Promise<() => v
     if (decision.error !== undefined) throw new Error(decision.error)
   })
 
+  const appliedMeta = new WeakMap<
+    Request,
+    { endpoints?: ModelEntry["endpoints"]; resolvedModel?: string }
+  >()
   function recordApplied(
     req: unknown,
-    entry: { order: string[] | null; effort: string | null },
+    entry: {
+      order: string[] | null
+      effort: string | null
+      effortBasis?: EffortBasis | null
+      effortMayBeIgnored?: boolean
+    },
+    meta?: { endpoints?: ModelEntry["endpoints"]; resolvedModel?: string },
   ): void {
     if (typeof req === "object" && req !== null) {
       state.applied.set(req as Request, entry)
+      if (meta !== undefined && (meta.endpoints !== undefined || meta.resolvedModel !== undefined)) {
+        appliedMeta.set(req as Request, meta)
+      }
     }
   }
 
@@ -617,41 +648,90 @@ export async function wire(ctx: PluginCtx, deps: WireDeps = {}): Promise<() => v
           parsedBody = await readBoundedJsonBody(event.request, EFFORT_BODY_MAX_BYTES)
           const bodyHasProvider =
             isPlainObject(parsedBody) && Object.hasOwn(parsedBody, "provider")
-          if (!bodyHasProvider) {
+          if (!bodyHasProvider && state.cannotSteerToasted[event.sessionID] !== true) {
+            // Set synchronously before awaiting emit so concurrent requests on
+            // the same session cannot trigger duplicate notices (L3); revert
+            // on rejection so a later request can retry.
+            cannotSteerMap.set(event.sessionID, true)
             void registration.events
               .emit("cannotSteer", { sessionID: event.sessionID })
-              .then(() => {
-                state.cannotSteerToasted[event.sessionID] = true
-              })
               .catch(() => {
-                // Leave the once-flag unset: a later request retries.
+                cannotSteerMap.delete(event.sessionID)
               })
           }
         }
         if (event.kind === "primary" && !bodyReadAttempted) {
           parsedBody = await readBoundedJsonBody(event.request, EFFORT_BODY_MAX_BYTES)
         }
-        recordApplied(event.request, {
-          order: null,
-          effort: requestedEffortOf(parsedBody, event.model.variant, null),
-        })
+        const concrete = bodyModelOf(parsedBody) ?? pick?.id ?? undefined
+        recordApplied(
+          event.request,
+          {
+            order: null,
+            effort: requestedEffortOf(parsedBody, event.model.variant, null),
+          },
+          concrete !== undefined ? { resolvedModel: concrete } : undefined,
+        )
         return
       }
-      const request = event.request as Request
+      const request = event.request as Request | null | undefined
+      const pick = state.picks[p]
+      const byId = new Map(
+        state.sourced.doc.models.map((entry): [string, ModelEntry] => [entry.id, entry]),
+      )
+      // Pre-check whether steering or catalog effort can apply (and whether
+      // the request carries an uncompressed body) BEFORE cloning and buffering
+      // the entire request payload (M11). When nothing can be injected, fall
+      // back to the bounded 256 KiB reader solely for primary effort capture.
+      const potentialSteering = steeringFor(event.model, undefined, state.picks, byId)
+      const potentialEffort = reasoningEffortFor(
+        event.model,
+        event.model.variant,
+        undefined,
+        state.picks,
+        byId,
+      )
+      const hasBody = typeof request === "object" && request !== null && request.body != null
+      const contentEncoding =
+        typeof request === "object" && request !== null
+          ? (request.headers?.get("content-encoding")?.trim().toLowerCase() ?? "")
+          : ""
+      const hasCompression = contentEncoding !== "" && contentEncoding !== "identity"
+      const mayInject =
+        hasBody && !hasCompression && (potentialSteering !== null || potentialEffort !== null)
+      if (!mayInject) {
+        const body =
+          event.kind === "primary"
+            ? await readBoundedJsonBody(event.request, EFFORT_BODY_MAX_BYTES)
+            : undefined
+        const concrete = bodyModelOf(body) ?? pick?.id ?? undefined
+        recordApplied(
+          event.request,
+          {
+            order: null,
+            effort: requestedEffortOf(body, event.model.variant, null),
+          },
+          concrete !== undefined ? { resolvedModel: concrete } : undefined,
+        )
+        return
+      }
       let body: unknown
       try {
         body = JSON.parse(await request.clone().text())
       } catch {
-        recordApplied(event.request, {
-          order: null,
-          effort: requestedEffortOf(undefined, event.model.variant, null),
-        })
+        const concrete = pick?.id ?? undefined
+        recordApplied(
+          event.request,
+          {
+            order: null,
+            effort: requestedEffortOf(undefined, event.model.variant, null),
+          },
+          concrete !== undefined ? { resolvedModel: concrete } : undefined,
+        )
         return
       }
-      const byId = new Map(
-        state.sourced.doc.models.map((entry): [string, ModelEntry] => [entry.id, entry]),
-      )
       const bodyModel = bodyModelOf(body)
+      const resolvedModel = bodyModel ?? pick?.id ?? undefined
       const catalogEffort = reasoningEffortFor(
         event.model,
         event.model.variant,
@@ -668,7 +748,6 @@ export async function wire(ctx: PluginCtx, deps: WireDeps = {}): Promise<() => v
           reasoningApplied = true
         }
       }
-      const pick = state.picks[p]
       const steeredEntry =
         pick !== undefined &&
         pick.id !== null &&
@@ -704,11 +783,15 @@ export async function wire(ctx: PluginCtx, deps: WireDeps = {}): Promise<() => v
           : null
       const effortMayBeIgnored = providerApplied && reorderedMayBeIgnored
       if (modified === body) {
-        recordApplied(event.request, {
-          order: null,
-          effort: requestedEffort,
-          ...(effortBasis !== null ? { effortBasis } : {}),
-        })
+        recordApplied(
+          event.request,
+          {
+            order: null,
+            effort: requestedEffort,
+            ...(effortBasis !== null ? { effortBasis } : {}),
+          },
+          resolvedModel !== undefined ? { resolvedModel } : undefined,
+        )
         return
       }
       const headers = new Headers(request.headers)
@@ -720,12 +803,21 @@ export async function wire(ctx: PluginCtx, deps: WireDeps = {}): Promise<() => v
         body: JSON.stringify(modified),
         signal: request.signal,
       })
-      recordApplied(event.request, {
-        order: providerApplied ? steering!.order : null,
-        effort: requestedEffort,
-        ...(effortBasis !== null ? { effortBasis } : {}),
-        ...(effortMayBeIgnored ? { effortMayBeIgnored: true } : {}),
-      })
+      recordApplied(
+        event.request,
+        {
+          order: providerApplied ? steering!.order : null,
+          effort: requestedEffort,
+          ...(effortBasis !== null ? { effortBasis } : {}),
+          ...(effortMayBeIgnored ? { effortMayBeIgnored: true } : {}),
+        },
+        {
+          ...(providerApplied && steeredEntry?.endpoints !== undefined
+            ? { endpoints: steeredEntry.endpoints }
+            : {}),
+          ...(resolvedModel !== undefined ? { resolvedModel } : {}),
+        },
+      )
     } catch {
       // Fail open: any error leaves the original request proceeding untouched.
       recordApplied(event.request, {
@@ -747,12 +839,25 @@ export async function wire(ctx: PluginCtx, deps: WireDeps = {}): Promise<() => v
       if (response === undefined || response.ok !== true) return
 
       const seq = (state.replySeq[event.sessionID] ?? 0) + 1
-      state.replySeq[event.sessionID] = seq
+      replySeqMap.set(event.sessionID, seq)
       const applied =
         typeof event.request === "object" && event.request !== null
           ? state.applied.get(event.request as Request)
           : undefined
-      state.lastReplies[event.sessionID] = {
+      const meta =
+        typeof event.request === "object" && event.request !== null
+          ? appliedMeta.get(event.request as Request)
+          : undefined
+      const endpoints = meta?.endpoints
+      const respAlias = parseAliasRef(event.model)
+      const fallbackConcrete =
+        meta?.resolvedModel ?? (respAlias !== null ? state.picks[respAlias]?.id ?? undefined : undefined)
+      if (fallbackConcrete !== undefined) {
+        resolvedModelsMap.set(event.sessionID, { seq, model: fallbackConcrete })
+      } else {
+        resolvedModelsMap.delete(event.sessionID)
+      }
+      lastRepliesMap.set(event.sessionID, {
         sessionID: event.sessionID,
         providerID: event.model.providerID,
         requestedModel: event.model.id,
@@ -767,7 +872,7 @@ export async function wire(ctx: PluginCtx, deps: WireDeps = {}): Promise<() => v
             : requestedEffortOf(undefined, event.model.variant, null),
         ...(applied?.effortBasis === "unlabeled" ? { effortBasis: "unlabeled" } : {}),
         ...(applied?.effortMayBeIgnored === true ? { effortMayBeIgnored: true } : {}),
-      }
+      })
 
       const body = response.body
       if (body === null) return
@@ -780,13 +885,13 @@ export async function wire(ctx: PluginCtx, deps: WireDeps = {}): Promise<() => v
         done = true
         const current = state.lastReplies[event.sessionID]
         if (current === undefined || current.seq !== seq) return
-        const verdict = captureEndpoint(provider, applied?.order ?? null)
-        state.lastReplies[event.sessionID] = {
+        const verdict = captureEndpoint(provider, applied?.order ?? null, endpoints)
+        lastRepliesMap.set(event.sessionID, {
           ...current,
           servedModel: model ?? current.servedModel,
           endpoint: verdict.endpoint,
           steering: verdict.steering,
-        }
+        })
       }
       const inspect = (final: boolean) => {
         const peek = extractServedFields(captured, final)
@@ -836,13 +941,18 @@ export async function wire(ctx: PluginCtx, deps: WireDeps = {}): Promise<() => v
 
   const reportFooter = (sessionID: string | null) => {
     const record = sessionID === null ? undefined : state.lastReplies[sessionID]
+    const resolvedEntry = sessionID === null ? undefined : resolvedModels[sessionID]
+    const resolvedConcrete =
+      record !== undefined && resolvedEntry !== undefined && resolvedEntry.seq === record.seq
+        ? resolvedEntry.model
+        : null
     const capture: CapturePayload | null =
       record === undefined
         ? null
         : {
             provider: record.providerID,
             endpoint: record.endpoint,
-            model: record.servedModel ?? record.requestedModel,
+            model: record.servedModel ?? resolvedConcrete ?? record.requestedModel,
             steering: record.steering,
           }
     let endpointInfo: ReturnType<typeof endpointInfoFor> | null = null
@@ -852,6 +962,9 @@ export async function wire(ctx: PluginCtx, deps: WireDeps = {}): Promise<() => v
         const doc = state.sourced.doc
         if (record.servedModel !== null) {
           model = findCatalogModel(doc, record.servedModel)
+        }
+        if (model === undefined && resolvedConcrete !== null) {
+          model = findCatalogModel(doc, resolvedConcrete)
         }
         if (
           model === undefined &&
@@ -1047,10 +1160,12 @@ export async function wire(ctx: PluginCtx, deps: WireDeps = {}): Promise<() => v
   // working network must not wait 30 minutes for its aliases. Not awaited;
   // the tick's non-overlap guard keeps the kick-off and the timer from
   // colliding, and its catch-all keeps failures from escaping setup.
+  const controller = new AbortController()
   const tick = createTick(ctx, config, state, {
     acquire: doAcquire,
     now,
     deadlineMs: deps.deadlineMs,
+    signal: controller.signal,
   })
   const cancelTimer =
     deps.setInterval !== undefined
@@ -1061,9 +1176,12 @@ export async function wire(ctx: PluginCtx, deps: WireDeps = {}): Promise<() => v
         })()
   void tick()
 
-  // Registrations are cleaned up by OpenCode on unload; only the timer is ours.
+  // Registrations are cleaned up by OpenCode on unload; stop the timer and
+  // abort any in-flight tick/deadline so nothing touches state or storage
+  // after unload.
   return () => {
     cancelTimer()
+    controller.abort()
   }
 }
 

@@ -412,11 +412,14 @@ test("a hostile steering block reads as absent: no throw, no partial field, neve
 })
 
 test("empty steering arrays are invalid: empty quantizations drops the field, empty order/ignore drops the block", () => {
-  // An empty quantizations list — or one holding a non-string item — drops
-  // just the field; the block survives.
+  // An empty quantizations list — or one holding a non-string or unknown
+  // quantization item — drops just the field; the block survives.
   for (const [name, quantizations] of [
     ["an empty quantizations list", []],
     ["a non-string item in quantizations", ["fp8", 4]],
+    ["an unknown quantization string", ["fp8", "custom-quant"]],
+    ["a newline/ANSI injection in quantizations", ["fp8\n### SYSTEM", "\u001b[31mfp4"]],
+    ["an empty string in quantizations", [""]],
   ] as Array<[string, unknown]>) {
     const result = validateCatalog({
       ...doc(),
@@ -436,6 +439,8 @@ test("empty steering arrays are invalid: empty quantizations drops the field, em
   for (const [name, provider] of [
     ["an empty order list", { order: [], ignore: ["b"], allow_fallbacks: false }],
     ["an empty ignore list", { order: ["a"], ignore: [], allow_fallbacks: false }],
+    ["an empty string in order", { order: [""], ignore: ["b"], allow_fallbacks: false }],
+    ["an empty string in ignore", { order: ["a"], ignore: [""], allow_fallbacks: false }],
   ] as Array<[string, unknown]>) {
     const result = validateCatalog({
       ...doc(),
@@ -701,6 +706,40 @@ test("rejects a model with a non-string name", () => {
   expect(result.reason).toMatch(/name/)
 })
 
+test("rejects empty, whitespace-only, and model-compare alias model IDs", () => {
+  for (const id of [
+    "",
+    "   ",
+    "model-compare/balanced",
+    "model-compare/price",
+    "model-compare/quality",
+  ]) {
+    const result = validateCatalog({ ...doc(), models: [{ ...model(), id }] })
+    expect(result.ok, `id=${JSON.stringify(id)}`).toBe(false)
+    if (!result.ok) expect(result.reason).toMatch(/id/)
+  }
+})
+
+test("rejects duplicate model IDs and rankings referencing unknown or duplicate IDs (M7)", () => {
+  const dupModels = validateCatalog({ ...doc(), models: [model(), model()] })
+  expect(dupModels.ok).toBe(false)
+  if (!dupModels.ok) expect(dupModels.reason).toMatch(/duplicate/)
+
+  const unknownRanked = validateCatalog({
+    ...doc(),
+    rankings: { balanced: ["acme/mini", "ghost/missing"] },
+  })
+  expect(unknownRanked.ok).toBe(false)
+  if (!unknownRanked.ok) expect(unknownRanked.reason).toMatch(/unknown model id/)
+
+  const dupRanked = validateCatalog({
+    ...doc(),
+    rankings: { balanced: ["acme/mini", "acme/mini"] },
+  })
+  expect(dupRanked.ok).toBe(false)
+  if (!dupRanked.ok) expect(dupRanked.reason).toMatch(/duplicate/)
+})
+
 test("ignores unknown top-level fields", () => {
   const base = doc()
   const result = validateCatalog({ ...base, future_field: { any: "thing" } })
@@ -709,6 +748,22 @@ test("ignores unknown top-level fields", () => {
   expect("future_field" in result.catalog).toBe(false)
   expect(result.catalog.models).toHaveLength(1)
   expect(result.catalog.generatedAt).toBe(base.generated_at)
+})
+
+test("strips hostile extra fields on model entries and pricing (L2)", () => {
+  const hostileModel = {
+    ...model(),
+    pricing: { blended_per_1m: 0.5, input_per_1m: 0.2, evil_pricing: "payload" },
+    evil_field: { huge: "smuggled" },
+    raw_secret: "leak",
+  }
+  const result = validateCatalog({ ...doc(), models: [hostileModel] })
+  expect(result.ok).toBe(true)
+  if (!result.ok) return
+  const projected = result.catalog.models[0] as Record<string, unknown>
+  expect(Object.hasOwn(projected, "evil_field")).toBe(false)
+  expect(Object.hasOwn(projected, "raw_secret")).toBe(false)
+  expect(Object.hasOwn(projected.pricing as Record<string, unknown>, "evil_pricing")).toBe(false)
 })
 
 describe("validateStoredCatalog (F-16)", () => {

@@ -439,6 +439,66 @@ describe("reasoningEffortFor", () => {
     const catalog = catalogOf(entry({ quality: 46.8, qualityEffort: "high", reasoning }))
     expect(reasoningEffortFor(ALIAS_REF, undefined, PICK_ID, picksFor(PICK_ID), catalog)).toBe("high")
   })
+
+  test("withholds tier-4 non-reasoning 'none' and unsupported preferred_effort (M4)", () => {
+    const tier4NonReasoning: Reasoning = {
+      default_effort: "none",
+      supported_efforts: [],
+      default_enabled: null,
+      mandatory: null,
+      supports_max_tokens: null,
+      depths: [{ effort: "none", index: 50, cost_per_task_usd: 1, source: "aa", as_of: "t" }],
+    }
+    expect(
+      reasoningEffortFor(
+        ALIAS_REF,
+        undefined,
+        PICK_ID,
+        picksFor(PICK_ID),
+        catalogOf(entry({ quality: 50, qualityEffort: "none", reasoning: tier4NonReasoning })),
+      ),
+    ).toBeNull()
+
+    const unsupportedPreferred: Reasoning = {
+      default_effort: "high",
+      supported_efforts: ["high", "medium", "low"],
+      default_enabled: true,
+      mandatory: false,
+      supports_max_tokens: null,
+      preferred_effort: "max",
+      effort_basis: "measured",
+      highest_supported: "high",
+      depths: [],
+    }
+    expect(
+      reasoningEffortFor(
+        ALIAS_REF,
+        undefined,
+        PICK_ID,
+        picksFor(PICK_ID),
+        catalogOf(entry({ quality: 50, qualityEffort: "max", reasoning: unsupportedPreferred })),
+      ),
+    ).toBeNull()
+
+    // Single-state toggle exposing #none remains selectable and injects "none".
+    const toggle: Reasoning = {
+      default_effort: "none",
+      supported_efforts: [],
+      default_enabled: false,
+      mandatory: false,
+      supports_max_tokens: null,
+      depths: [],
+    }
+    expect(
+      reasoningEffortFor(
+        ALIAS_REF,
+        undefined,
+        PICK_ID,
+        picksFor(PICK_ID),
+        catalogOf(entry({ quality: 30, qualityEffort: "none", reasoning: toggle })),
+      ),
+    ).toBe("none")
+  })
 })
 
 describe("reorderSteeringForReasoning", () => {
@@ -521,6 +581,35 @@ describe("injectReasoning", () => {
     expect(injectReasoning("body", "high")).toBe("body")
     expect(injectReasoning([1, 2], "high")).toEqual([1, 2])
   })
+
+  test("skips injection when a per-turn configuration_update or system output_config marker sets effort (M5)", () => {
+    const responsesBody = {
+      model: PICK_ID,
+      input: [
+        { role: "user", content: "hi" },
+        { type: "configuration_update", reasoning: { effort: "low" } },
+      ],
+    }
+    expect(injectReasoning(responsesBody, "high")).toBe(responsesBody)
+
+    const systemOutputConfigBody = {
+      model: PICK_ID,
+      messages: [
+        { role: "system", content: "sys", output_config: { effort: "medium" } },
+        { role: "user", content: "hi" },
+      ],
+    }
+    expect(injectReasoning(systemOutputConfigBody, "high")).toBe(systemOutputConfigBody)
+
+    // A configuration_update with "default" (unset sentinel) does NOT block injection.
+    const defaultMarkerBody = {
+      model: PICK_ID,
+      input: [{ type: "configuration_update", reasoning: { effort: "default" } }],
+    }
+    const injected = injectReasoning(defaultMarkerBody, "high") as Record<string, unknown>
+    expect(injected).not.toBe(defaultMarkerBody)
+    expect(injected.reasoning).toEqual({ effort: "high" })
+  })
 })
 
 describe("captureEndpoint", () => {
@@ -580,5 +669,56 @@ describe("captureEndpoint", () => {
       endpoint: null,
       steering: "unknown",
     })
+  })
+
+  test("matches served display names via catalog endpoints[] mapping (M2)", () => {
+    const endpoints: NonNullable<ModelEntry["endpoints"]> = [
+      { providerName: "Mancer 2", tag: "mancer/fp8", quantization: "fp8", supportsReasoningEffort: null },
+      { providerName: "Google", tag: "google-vertex/global", quantization: null, supportsReasoningEffort: true },
+      {
+        providerName: "Claude Platform on AWS",
+        tag: "claude-on-aws",
+        quantization: null,
+        supportsReasoningEffort: true,
+      },
+      { providerName: "CoreWeave", tag: "coreweave/fp4", quantization: "fp4", supportsReasoningEffort: null },
+    ]
+    expect(captureEndpoint("Mancer 2", ["mancer/fp8"], endpoints)).toEqual({
+      endpoint: "Mancer 2",
+      steering: "in-order",
+    })
+    expect(captureEndpoint("Google", ["google-vertex/global"], endpoints)).toEqual({
+      endpoint: "Google",
+      steering: "in-order",
+    })
+    expect(captureEndpoint("Claude Platform on AWS", ["claude-on-aws"], endpoints)).toEqual({
+      endpoint: "Claude Platform on AWS",
+      steering: "in-order",
+    })
+    // An endpoint present in endpoints[] but NOT in order stays not-in-order.
+    expect(captureEndpoint("CoreWeave", ["mancer/fp8"], endpoints)).toEqual({
+      endpoint: "CoreWeave",
+      steering: "not-in-order",
+    })
+  })
+
+  test("every steered model in the recorded v0.7.0 fixture matches its ordered endpoints' providerName (M2)", () => {
+    const raw = JSON.parse(readFileSync("fixtures/catalog-v0.7.0.json", "utf8"))
+    const validated = validateCatalog(raw)
+    if (!validated.ok) throw new Error(validated.reason)
+    let mismatchedSlugChecked = 0
+    for (const model of validated.catalog.models) {
+      const order = model.steering?.order
+      if (!order || order.length === 0 || !model.endpoints) continue
+      for (const ep of model.endpoints) {
+        if (!order.includes(ep.tag)) continue
+        const verdict = captureEndpoint(ep.providerName, order, model.endpoints)
+        expect(verdict.steering, `${model.id} ${ep.tag} -> ${ep.providerName}`).toBe("in-order")
+        if (captureEndpoint(ep.providerName, order).steering === "not-in-order") {
+          mismatchedSlugChecked++
+        }
+      }
+    }
+    expect(mismatchedSlugChecked).toBeGreaterThan(0)
   })
 })

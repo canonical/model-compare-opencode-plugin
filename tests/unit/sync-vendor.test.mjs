@@ -1,7 +1,7 @@
 // tests/unit/sync-vendor.test.mjs
 import { readFileSync } from "node:fs"
 import { describe, expect, test } from "vitest"
-import { changelogSection } from "../../scripts/sync-vendor.mjs"
+import { changelogSection, fetchOK, validateTag } from "../../scripts/sync-vendor.mjs"
 
 const SAMPLE_CHANGELOG = [
   "# Changelog",
@@ -89,5 +89,52 @@ describe("changelogSection", () => {
   test("scripts/sync-vendor.mjs guards its CLI entrypoint with invokedDirectly", () => {
     const src = readFileSync("scripts/sync-vendor.mjs", "utf8")
     expect(src).toMatch(/invokedDirectly\(import\.meta\.url,\s*process\.argv\[1\]\)/)
+  })
+})
+
+describe("sync-vendor tag validation and HTTPS-only manual redirects (L7)", () => {
+  test("validateTag accepts valid semver/ref tags and rejects traversal/injection payloads", () => {
+    expect(validateTag("v0.7.12")).toBe("v0.7.12")
+    expect(validateTag("v1.0.0-rc.1")).toBe("v1.0.0-rc.1")
+    for (const bad of ["", "../evil", "v1/../../x", "v1?foo=bar", "v1#frag", "-v1", ".hidden", "v1 two"]) {
+      expect(() => validateTag(bad), bad).toThrow(/invalid tag/)
+    }
+  })
+
+  test("fetchOK uses manual redirect mode + AbortSignal and refuses http redirects before contacting target", async () => {
+    const calls = []
+    const fetchImpl = async (url, init) => {
+      calls.push({ url: String(url), redirect: init?.redirect, hasSignal: init?.signal instanceof AbortSignal })
+      return new Response(null, { status: 302, headers: { location: "http://evil.example/payload" } })
+    }
+    await expect(
+      fetchOK("https://api.github.com/repos/canonical/model-compare/git/refs/tags/v0.7.12", "tag", {
+        fetchImpl,
+      }),
+    ).rejects.toThrow(/leaves https/i)
+    expect(calls).toEqual([
+      {
+        url: "https://api.github.com/repos/canonical/model-compare/git/refs/tags/v0.7.12",
+        redirect: "manual",
+        hasSignal: true,
+      },
+    ])
+  })
+
+  test("fetchOK follows https redirects manually", async () => {
+    let n = 0
+    const fetchImpl = async () => {
+      n++
+      if (n === 1) {
+        return new Response(null, {
+          status: 301,
+          headers: { location: "https://raw.githubusercontent.com/canonical/model-compare/abc/model_compare.py" },
+        })
+      }
+      return new Response("ok", { status: 200 })
+    }
+    const res = await fetchOK("https://example.com/start", "test", { fetchImpl })
+    expect(await res.text()).toBe("ok")
+    expect(n).toBe(2)
   })
 })

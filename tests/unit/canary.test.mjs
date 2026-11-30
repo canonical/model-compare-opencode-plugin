@@ -203,4 +203,9 @@ describe("checkCanary", () => {
       expect(checkCanary(doc).reason).toMatch(/rankings\.price/)
     }
   })
+
+  test("scripts/canary-check.mjs guards its CLI entrypoint with invokedDirectly (L7)", () => {
+    const src = readFileSync("scripts/canary-check.mjs", "utf8")
+    expect(src).toMatch(/invokedDirectly\(import\.meta\.url,\s*process\.argv\[1\]\)/)
+  })
 })

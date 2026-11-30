@@ -212,8 +212,13 @@ describe("endpointInfoFor (the served endpoint's attributes)", () => {
     })
   })
 
-  test("a model without reasoning has no effort", () => {
-    expect(endpointInfoFor(model(), "Novita", "max").effort).toBeNull()
+  test("a cataloged model without reasoning preserves a non-empty requestedEffort with unknown relation (L4)", () => {
+    expect(endpointInfoFor(model(), "Novita", "max").effort).toEqual({
+      value: "max",
+      relation: "unknown",
+      default: null,
+    })
+    expect(endpointInfoFor(model(), "Novita", null).effort).toBeNull()
   })
 
   test("a null endpoint skips quantization while preserving the model's effort comparison", () => {
