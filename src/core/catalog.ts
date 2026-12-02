@@ -33,6 +33,20 @@ function isNonEmptyStringList(value: unknown): value is string[] {
   )
 }
 
+// A dense list of non-empty strings with a hard size cap. `Array.prototype.every`
+// skips holes, and spreading a sparse array materializes `undefined`, so the
+// projection checks own indices explicitly. JSON.parse cannot produce holes;
+// this guards hand-built callers and hostile stored records.
+function isDenseStringList(value: unknown, max: number): value is string[] {
+  if (!Array.isArray(value) || value.length > max) return false
+  for (let i = 0; i < value.length; i++) {
+    if (!Object.hasOwn(value, i)) return false
+    const item = value[i]
+    if (typeof item !== "string" || item === "") return false
+  }
+  return true
+}
+
 function isValidQuantizationList(value: unknown): value is string[] {
   return (
     Array.isArray(value) &&
@@ -86,6 +100,7 @@ function projectEndpoints(
       tag: string
       quantization: string | null
       supportsReasoningEffort: boolean | null
+      supportedParameters: string[] | null
     }>
   | undefined {
   if (!Array.isArray(raw)) return undefined
@@ -94,6 +109,7 @@ function projectEndpoints(
     tag: string
     quantization: string | null
     supportsReasoningEffort: boolean | null
+    supportedParameters: string[] | null
   }> = []
   for (const record of raw) {
     if (!isObject(record)) continue
@@ -103,15 +119,15 @@ function projectEndpoints(
       (typeof record.quantization === "string" && record.quantization !== "")
     if (!validQuant) continue
     const params = record.supported_parameters
+    const supportedParameters = isDenseStringList(params, 128) ? [...params] : null
     const supportsReasoningEffort =
-      Array.isArray(params) && params.every((param) => typeof param === "string" && param !== "")
-        ? params.includes("reasoning_effort")
-        : null
+      supportedParameters === null ? null : supportedParameters.includes("reasoning_effort")
     endpoints.push({
       providerName: record.provider_name,
       tag: typeof record.tag === "string" ? record.tag : "",
       quantization: record.quantization as string | null,
       supportsReasoningEffort,
+      supportedParameters,
     })
   }
   return endpoints.length === 0 ? undefined : endpoints
@@ -434,10 +450,11 @@ export function validateStoredCatalog(
               tag: endpoint.tag,
               quantization: endpoint.quantization,
             }
-            if (endpoint.supportsReasoningEffort === true) {
-              rebuilt.supported_parameters = ["reasoning_effort"]
-            } else if (endpoint.supportsReasoningEffort === false) {
-              rebuilt.supported_parameters = []
+            if (
+              Array.isArray(endpoint.supportedParameters) &&
+              endpoint.supportedParameters.length <= 128
+            ) {
+              rebuilt.supported_parameters = [...endpoint.supportedParameters]
             }
             return rebuilt
           })

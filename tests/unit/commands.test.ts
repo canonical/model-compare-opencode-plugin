@@ -12,6 +12,7 @@ import {
   parseUseBest,
   reportEntries,
   sanitizeCatalogText,
+  skippedNote,
   steeringNote,
 } from "../../src/opencode/commands"
 
@@ -98,6 +99,25 @@ const ALL_PICKS = {
   quality: { id: "m/both", fromFallback: false },
 }
 const ALL_ENABLED = { balanced: true, price: true, quality: true }
+
+function toolOnlyEntry(id: string): ModelEntry {
+  return {
+    ...entry(id, { balanced: 0.1, price: 0.1, quality: 0.1 }),
+    endpoints: [
+      {
+        providerName: "Tool",
+        tag: "tool",
+        quantization: "unknown",
+        supportsReasoningEffort: false,
+        supportedParameters: ["tools", "tool_choice"],
+      },
+    ],
+  }
+}
+
+function withToolOnly(doc: Catalog, ...ids: string[]): Catalog {
+  return { ...doc, models: [...doc.models, ...ids.map(toolOnlyEntry)] }
+}
 
 describe("parseUseBest", () => {
   test("empty text → the default priority", () => {
@@ -705,6 +725,41 @@ describe("formatReport", () => {
       expect(noteIndex).toBeGreaterThan(0)
       expect(lastResponseIndex).toBe(noteIndex + 1)
       expect(lastResponseIndex).toBe(lines.length - 1)
+    })
+
+    test("skippedNote counts one and many, and is null when zero", () => {
+      expect(skippedNote(DOC)).toBeNull()
+      expect(skippedNote(withToolOnly(DOC, "m/tool"))).toBe(
+        "Skipped: 1 model with no text generation",
+      )
+      expect(skippedNote(withToolOnly(DOC, "m/tool", "m/tool2"))).toBe(
+        "Skipped: 2 models with no text generation",
+      )
+    })
+
+    test("the skipped footer sits between the steering note and the last-response line", () => {
+      const report = formatReport(
+        { doc: withToolOnly(STEERED_DOC, "m/tool"), acquiredAt: Date.now() - HOUR },
+        RANKS,
+        {
+          picks: ALL_PICKS,
+          enabled: ALL_ENABLED,
+          capture: {
+            provider: "openrouter",
+            endpoint: "Novita",
+            model: "m/fp8",
+            steering: "in-order",
+          },
+        },
+      )
+      const lines = report.split("\n")
+      const note = lines.indexOf("routing steered to fp8, fp4, fp16 endpoints (aliases only)")
+      const skipped = lines.indexOf("Skipped: 1 model with no text generation")
+      const last = lines.indexOf("last response: m/fp8 @ Novita (provider: openrouter)")
+      expect(note).toBeGreaterThan(0)
+      expect(skipped).toBe(note + 1)
+      expect(last).toBe(skipped + 1)
+      expect(last).toBe(lines.length - 1)
     })
 
     test("without a capture the last-response line is omitted entirely", () => {

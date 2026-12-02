@@ -64,7 +64,12 @@ function memoryStorage(record: unknown, seenKeys: string[] = []): Storage {
 
 describe("readCachedDoc record validation", () => {
   test("a well-formed record reads back as the cached Sourced under its cache key", async () => {
-    const record = { v: 2, source: IDENTITY, doc: projectedDoc(), acquiredAt: 1_000_000_000_000 }
+    const record = {
+      v: DOC_CACHE_VERSION,
+      source: IDENTITY,
+      doc: projectedDoc(),
+      acquiredAt: 1_000_000_000_000,
+    }
     const seenKeys: string[] = []
     const cached = await readCachedDoc(memoryStorage(record, seenKeys), IDENTITY)
     expect(seenKeys).toEqual([CACHE_KEY])
@@ -73,7 +78,7 @@ describe("readCachedDoc record validation", () => {
 
   test("a record with a non-finite acquiredAt (JSON.parse 1e999) is a cache miss", async () => {
     const record = {
-      v: 2,
+      v: DOC_CACHE_VERSION,
       source: IDENTITY,
       doc: projectedDoc(),
       acquiredAt: JSON.parse("1e999") as number, // Infinity — the isValidPin vector
@@ -88,6 +93,12 @@ describe("readCachedDoc record validation", () => {
     // best-selectable-depth score. Serving v1 after the upgrade would mix the
     // two semantics, so it must be discarded and re-fetched.
     const record = { v: 1, source: IDENTITY, doc: projectedDoc(), acquiredAt: 1_000_000_000_000 }
+    const cached = await readCachedDoc(memoryStorage(record), IDENTITY)
+    expect(cached).toBeNull()
+  })
+
+  test("a v2-era record (without the endpoint parameter projection) is a cache miss", async () => {
+    const record = { v: 2, source: IDENTITY, doc: projectedDoc(), acquiredAt: 1_000_000_000_000 }
     const cached = await readCachedDoc(memoryStorage(record), IDENTITY)
     expect(cached).toBeNull()
   })

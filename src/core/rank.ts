@@ -2,6 +2,7 @@
 // Weight merging, scoring, and ranking (design §5, §6). Pure functions over a
 // validated Catalog — no I/O, no OpenCode imports.
 
+import { isTextGenerationCapable } from "./eligibility"
 import type { Catalog, ModelEntry, Priority, Weights } from "./types"
 import { DEFAULT_WEIGHTS } from "./types"
 
@@ -176,15 +177,17 @@ export function rankModels(
   catalog: Catalog,
   p: Priority,
   override?: Partial<Weights>,
+  eligible: (m: ModelEntry) => boolean = isTextGenerationCapable,
 ): { ids: string[]; usedFallbackWeights: boolean } {
   if (!override) {
     const published = catalog.rankings[p]
     if (published) {
-      const modelIds = new Set(catalog.models.map((m) => m.id))
+      const byId = new Map(catalog.models.map((m) => [m.id, m]))
       const seen = new Set<string>()
       const valid: string[] = []
       for (const id of published) {
-        if (modelIds.has(id) && !seen.has(id)) {
+        const model = byId.get(id)
+        if (model !== undefined && eligible(model) && !seen.has(id)) {
           seen.add(id)
           valid.push(id)
         }
@@ -192,10 +195,16 @@ export function rankModels(
       return { ids: valid, usedFallbackWeights: false }
     }
     // No published ranking: sort by the published overall score (design §6).
-    return { ids: rankBy(catalog.models, (m) => m.scores.overall[p]), usedFallbackWeights: false }
+    return {
+      ids: rankBy(catalog.models.filter(eligible), (m) => m.scores.overall[p]),
+      usedFallbackWeights: false,
+    }
   }
   const eff = effectiveWeights(catalog, p, override)
   // A zero-sum merged map falls back to the published (or DEFAULT) weights,
   // which `effectiveWeights` returns in `weights` on that path.
-  return { ids: rankBy(catalog.models, (m) => overallScore(m, eff.weights)), usedFallbackWeights: eff.zeroSum }
+  return {
+    ids: rankBy(catalog.models.filter(eligible), (m) => overallScore(m, eff.weights)),
+    usedFallbackWeights: eff.zeroSum,
+  }
 }

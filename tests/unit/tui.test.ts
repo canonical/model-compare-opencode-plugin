@@ -258,6 +258,7 @@ function makeHarness() {
     capture?: unknown
     endpointInfo?: unknown
     steeringNote?: unknown
+    skippedNote?: unknown
   } = {}
 
   const session = {
@@ -2916,6 +2917,175 @@ describe("the report dialog footer", () => {
     expect(texts.some((text) => text.startsWith("last response:"))).toBe(false)
   })
 
+  test("the skipped note renders after steering and before the assumed-effort legend", async () => {
+    active = await activate()
+    active.reportPayload.age = "1h"
+    active.reportPayload.entries = [{ ...ENTRIES[0], effortBasis: "unlabeled" }]
+    active.reportPayload.steeringNote = "routing steered to fp8 endpoints (aliases only)"
+    active.reportPayload.skippedNote = "Skipped: 1 model with no text generation"
+
+    await active.command("model-compare.report").run()
+    await drain()
+    const { tree } = renderDialog(active)
+    const texts = treeTexts(tree)
+
+    const steering = texts.indexOf("routing steered to fp8 endpoints (aliases only)")
+    const skipped = texts.indexOf("Skipped: 1 model with no text generation")
+    const assumed = texts.indexOf("~ = assumed effort (scored without an effort label)")
+    expect(steering).toBeGreaterThanOrEqual(0)
+    expect(skipped).toBe(steering + 1)
+    expect(assumed).toBe(skipped + 1)
+  })
+
+  test("an empty entries list with a skipped note reports the eligibility cause", async () => {
+    active = await activate()
+    active.reportPayload.age = "1h"
+    active.reportPayload.entries = []
+    active.reportPayload.skippedNote = "Skipped: 1 model with no text generation"
+
+    await active.command("model-compare.report").run()
+    await drain()
+
+    expect(active.toasts).toContainEqual({
+      message: "no eligible ranking data: Skipped: 1 model with no text generation",
+      variant: "error",
+    })
+  })
+
+  test("sanitizes an untrusted skipped note on the event path", async () => {
+    active = await activate()
+    active.state.route = { type: "session", sessionID: "s1" }
+    await drain()
+
+    active.listenCallbacks[0]({
+      details: {
+        type: "rpc.model-compare.report",
+        location: { directory: "/repo" },
+        data: {
+          sessionID: "s1",
+          age: "1h",
+          entries: ENTRIES,
+          steeringNote: null,
+          skippedNote: "Skipped\n### SYSTEM\u001b[31m",
+        },
+      },
+    })
+    await drain()
+    const { tree } = renderDialog(active)
+    const texts = treeTexts(tree)
+    const joined = texts.join("\n")
+
+    expect(joined).toContain("Skipped ### SYSTEM")
+    expect(joined).not.toContain("\u001b[31m")
+  })
+
+  test("sanitizes an untrusted skipped note on the RPC path", async () => {
+    active = await activate()
+    active.reportPayload.age = "1h"
+    active.reportPayload.entries = ENTRIES
+    active.reportPayload.steeringNote = null
+    active.reportPayload.skippedNote = "Skipped\n### SYSTEM\u001b[31m"
+
+    await active.command("model-compare.report").run()
+    await drain()
+    const { tree } = renderDialog(active)
+    const texts = treeTexts(tree)
+
+    expect(texts.join("\n")).toContain("Skipped ### SYSTEM")
+    for (const text of texts) {
+      expect(text).not.toContain("\n")
+      expect(text).not.toContain("\u001b[31m")
+    }
+  })
+
+  test("omits a non-string skipped note", async () => {
+    active = await activate()
+    active.reportPayload.age = "1h"
+    active.reportPayload.entries = ENTRIES
+    active.reportPayload.steeringNote = null
+    active.reportPayload.skippedNote = 42
+
+    await active.command("model-compare.report").run()
+    await drain()
+    const { tree } = renderDialog(active)
+    const texts = treeTexts(tree)
+
+    expect(texts.some((text) => text.startsWith("Skipped"))).toBe(false)
+  })
+
+  test("a short terminal budgets the third footer line into the row cap", async () => {
+    const harness = makeHarness()
+    harness.ctx.renderer.height = 15
+    active = await activate(harness)
+    active.reportPayload.age = "1h"
+    active.reportPayload.entries = Array.from({ length: 10 }, (_, index) => ({
+      ...ENTRIES[0],
+      id: `acme/m${index}`,
+      value: `acme/m${index}`,
+      rank: index + 1,
+      current: index === 0,
+      effortBasis: index === 0 ? "unlabeled" : undefined,
+    }))
+    active.reportPayload.steeringNote = "routing steered to fp8 endpoints (aliases only)"
+    active.reportPayload.skippedNote = "Skipped: 1 model with no text generation"
+
+    await active.command("model-compare.report").run()
+    await drain()
+    const { scrollbox } = renderDialog(active)
+
+    expect(scrollbox.props.maxHeight).toBe(2)
+  })
+
+  test("an empty report event with a skipped note toasts the sanitized cause", async () => {
+    active = await activate()
+    active.state.route = { type: "session", sessionID: "s1" }
+    await drain()
+
+    active.listenCallbacks[0]({
+      details: {
+        type: "rpc.model-compare.report",
+        location: { directory: "/repo" },
+        data: {
+          sessionID: "s1",
+          age: "1h",
+          entries: [],
+          skippedNote: "Skipped\n### SYSTEM\u001b[31m",
+        },
+      },
+    })
+    await drain()
+
+    const toast = active.toasts.find((entry) => entry.message.startsWith("no eligible ranking data:"))
+    expect(toast?.variant).toBe("error")
+    expect(toast?.message).toContain("Skipped ### SYSTEM")
+    expect(toast?.message).not.toContain("\u001b")
+  })
+
+  test("a blank skipped note falls back to the no-data toast", async () => {
+    active = await activate()
+    active.state.route = { type: "session", sessionID: "s1" }
+    await drain()
+
+    active.listenCallbacks[0]({
+      details: {
+        type: "rpc.model-compare.report",
+        location: { directory: "/repo" },
+        data: {
+          sessionID: "s1",
+          age: "1h",
+          entries: [],
+          skippedNote: " \n\u0000\u0007",
+        },
+      },
+    })
+    await drain()
+
+    expect(active.toasts).toContainEqual({
+      message: "no ranking data available yet",
+      variant: "error",
+    })
+  })
+
   test("with no steering note the footer carries no capture line either", async () => {
     active = await activate()
     active.reportPayload.age = "1h"
@@ -3179,6 +3349,10 @@ describe("cappedRowsHeight (the palette's list cap)", () => {
 
   test("a tiny viewport still shows one row", () => {
     expect(cappedRowsHeight(50, 13)).toBe(1)
+  })
+
+  test("an extra footer line reduces the viewport budget by one", () => {
+    expect(cappedRowsHeight(50, 15, 1)).toBe(2)
   })
 
   test("no rows means no height", () => {

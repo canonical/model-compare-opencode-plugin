@@ -48,7 +48,7 @@ describe("guardDecision", () => {
         () => false,
       )
       expect(decision).toEqual({
-        error: `model-compare: no ranking data for openrouter/model-compare/${p}; set options.fallback or check the data source`,
+        error: `model-compare: no eligible ranking data for openrouter/model-compare/${p}; set options.fallback or check the data source`,
       })
     }
   })

@@ -45,19 +45,21 @@ export async function writeRecord(
 
 // ---- the document cache (§7.9) ------------------------------------------------
 // The last validated catalog and when the plugin acquired it:
-//   { v: 2, source: <identity>, doc: Catalog, acquiredAt: number }
+//   { v: 3, source: <identity>, doc: Catalog, acquiredAt: number }
 // stored per SOURCE IDENTITY, so a document is only ever served for the source
 // that produced it: changing `catalogURL`, `scriptPath` or `source` is a cache
 // miss, never a 6-hour stale answer from the previous source.
 //
-// The record version tracks the CATALOG era, not the storage format: v1 held a
-// schema-v5 catalog, whose `quality` is the AA index at the OpenRouter default
-// effort; v2 holds schema v6, where `quality` is the index at the best measured
-// selectable depth. The two semantics must never mix, so a v1 record is a cache
-// miss and is re-fetched (pins live under effective-weights keys and are
-// reloaded from storage on each refresh tick for the acquired document's weight
-// bucket, so they survive doc-cache era bumps and source switches).
-export const DOC_CACHE_VERSION = 2
+// The record version tracks the CATALOG era and the projection shape: v1 held
+// a schema-v5 catalog, whose `quality` is the AA index at the OpenRouter
+// default effort; v2 holds schema v6, where `quality` is the index at the best
+// measured selectable depth; v3 adds the per-endpoint `supportedParameters`
+// projection used by the text-generation eligibility guard. The semantics must
+// never mix, so an older record is a cache miss and is re-fetched (pins live
+// under effective-weights keys and are reloaded from storage on each refresh
+// tick for the acquired document's weight bucket, so they survive doc-cache
+// era bumps and source switches).
+export const DOC_CACHE_VERSION = 3
 
 export const remoteIdentity = (url: string): string => `remote:${url}`
 // The vendored copy has a fixed identity: its path changes with every install

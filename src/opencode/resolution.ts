@@ -27,6 +27,9 @@ export function planPicks(input: {
   config: Config
   // null = no fresh catalog (cold start, offline start, failed refresh).
   doc: Catalog | null
+  // A catalog to test a stored pin against when `doc` is null (warm start,
+  // failed/empty refresh). Omitted defaults to `doc`; null means none.
+  eligibilityDoc?: Catalog | null
   runnable: ReadonlySet<string>
   pins: Partial<Record<Priority, Pin>>
   now: number
@@ -42,6 +45,7 @@ export function planPicks(input: {
   for (const p of PRIORITIES) {
     const resolved = resolve({
       catalog: doc,
+      eligibilityDoc: doc ?? input.eligibilityDoc ?? null,
       p,
       override: config.weights[p],
       runnable: (id) => runnable.has(id),

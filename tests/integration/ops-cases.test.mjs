@@ -108,7 +108,8 @@ const DELEGATION_PROMPT =
 const REFUSAL_TEXT =
   "model-compare: openrouter/model-compare/quality is currently disabled " +
   "(no ranking data); not switching"
-const GUARD_ERROR = "model-compare: no ranking data for openrouter/model-compare/quality"
+const GUARD_ERROR =
+  "model-compare: no eligible ranking data for openrouter/model-compare/quality"
 // The model the zero-models-state baseline runs pin with --model: the shared
 // healthy baseline (see BASELINE_MODEL in harness.mjs — its note covers why
 // EVERY unpinned run in this suite is pinned). The root default here is the
@@ -371,10 +372,10 @@ function docCacheRecords() {
   return out
     .split("\n")
     .map((line) => JSON.parse(line))
-    // v2 is the v6-catalog doc-cache era (src/opencode/storage.ts
-    // DOC_CACHE_VERSION): v1 records hold schema-v5 catalogs and are discarded
-    // by the plugin on read.
-    .filter((record) => record?.v === 2 && typeof record.doc === "object" && typeof record.acquiredAt === "number")
+    // v3 is the v6-catalog doc-cache era with the endpoint parameter
+    // projection (src/opencode/storage.ts DOC_CACHE_VERSION): older records
+    // are discarded by the plugin on read.
+    .filter((record) => record?.v === 3 && typeof record.doc === "object" && typeof record.acquiredAt === "number")
     .sort((a, b) => b.acquiredAt - a.acquiredAt)
 }
 
