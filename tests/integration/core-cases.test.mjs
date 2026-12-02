@@ -176,7 +176,7 @@ suite("model-compare integration: live OpenCode server (spec §13)", () => {
 
       const output = `${result.stdout}\n${result.stderr}`
       const guardError =
-        "model-compare: no ranking data for openrouter/model-compare/quality"
+        "model-compare: no eligible ranking data for openrouter/model-compare/quality"
       expect(
         output,
         `expected the guard error text in the CLI output\n${context(result)}`,
@@ -214,7 +214,7 @@ suite("model-compare integration: live OpenCode server (spec §13)", () => {
 
       const output = `${result.stdout}\n${result.stderr}`
       const guardError =
-        "model-compare: no ranking data for openrouter/model-compare/quality"
+        "model-compare: no eligible ranking data for openrouter/model-compare/quality"
       expect(
         output,
         `expected the guard error text in the CLI output\n${context(result)}`,

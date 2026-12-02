@@ -498,12 +498,19 @@ test("projects the per-endpoint list and the default precision", () => {
   expect(result.ok).toBe(true)
   if (!result.ok) return
   expect(result.catalog.models[0].endpoints).toEqual([
-    { providerName: "Novita", tag: "novita/fp8", quantization: "fp8", supportsReasoningEffort: null },
+    {
+      providerName: "Novita",
+      tag: "novita/fp8",
+      quantization: "fp8",
+      supportsReasoningEffort: null,
+      supportedParameters: null,
+    },
     {
       providerName: "OpenInference",
       tag: "open-inference/fp4",
       quantization: "fp4",
       supportsReasoningEffort: null,
+      supportedParameters: null,
     },
   ])
   expect(result.catalog.models[0].defaultPrecision).toBe("fp8")
@@ -531,7 +538,13 @@ test("a hostile endpoint list is normalized field-by-field, never passed through
   expect(result.ok).toBe(true)
   if (!result.ok) return
   expect(result.catalog.models[0].endpoints).toEqual([
-    { providerName: "Novita", tag: "", quantization: "fp8", supportsReasoningEffort: null },
+    {
+      providerName: "Novita",
+      tag: "",
+      quantization: "fp8",
+      supportsReasoningEffort: null,
+      supportedParameters: null,
+    },
   ])
   expect(result.catalog.models[0].defaultPrecision).toBeNull()
 })
@@ -578,26 +591,72 @@ test("projectEndpoints keeps null-quantization endpoints and tri-state capabilit
       tag: "google-ai-studio",
       quantization: null,
       supportsReasoningEffort: true,
+      supportedParameters: ["tools", "reasoning_effort"],
     },
     {
       providerName: "Other",
       tag: "other/fp8",
       quantization: "fp8",
       supportsReasoningEffort: false,
+      supportedParameters: ["tools"],
     },
     {
       providerName: "Legacy",
       tag: "legacy/fp8",
       quantization: "fp8",
       supportsReasoningEffort: null,
+      supportedParameters: null,
     },
     {
       providerName: "EmptyParam",
       tag: "empty/fp8",
       quantization: "fp8",
       supportsReasoningEffort: null,
+      supportedParameters: null,
     },
   ])
+})
+
+test("projects supported_parameters and caps an oversized list at 128 entries", () => {
+  const endpoint = (params: unknown) => ({
+    provider_name: "P",
+    tag: "p",
+    quantization: "fp8",
+    ...(params === undefined ? {} : { supported_parameters: params }),
+  })
+  const sparse: string[] = []
+  sparse[1] = "tools"
+  const result = validateCatalog({
+    ...doc(),
+    models: [
+      {
+        ...model(),
+        endpoints: [
+          endpoint(["tools", "reasoning_effort"]),
+          endpoint([]),
+          endpoint(undefined),
+          endpoint(Array.from({ length: 129 }, (_, i) => `param${i}`)),
+          endpoint(Array.from({ length: 128 }, (_, i) => `param${i}`)),
+          endpoint(sparse),
+        ],
+      },
+    ],
+  })
+  expect(result.ok).toBe(true)
+  if (!result.ok) return
+  const endpoints = result.catalog.models[0].endpoints ?? []
+  expect(endpoints[0]?.supportedParameters).toEqual(["tools", "reasoning_effort"])
+  expect(endpoints[0]?.supportsReasoningEffort).toBe(true)
+  expect(endpoints[1]?.supportedParameters).toEqual([])
+  expect(endpoints[1]?.supportsReasoningEffort).toBe(false)
+  expect(endpoints[2]?.supportedParameters).toBeNull()
+  expect(endpoints[2]?.supportsReasoningEffort).toBeNull()
+  expect(endpoints[3]?.supportedParameters).toBeNull()
+  expect(endpoints[3]?.supportsReasoningEffort).toBeNull()
+  expect(endpoints[4]?.supportedParameters).toHaveLength(128)
+  expect(endpoints[4]?.supportsReasoningEffort).toBe(false)
+  expect(endpoints[5]?.supportedParameters).toBeNull()
+  expect(endpoints[5]?.supportsReasoningEffort).toBeNull()
 })
 
 test("projectReasoning preserves absent vs explicit-null preferred_effort", () => {
@@ -813,6 +872,43 @@ describe("validateStoredCatalog (F-16)", () => {
     const stored = JSON.parse(JSON.stringify(first.catalog))
     expect(validateStoredCatalog(stored)).toEqual({ ok: true, catalog: first.catalog })
   })
+
+  test.each([
+    { label: "reasoning-capable", params: ["tools", "reasoning_effort"], expected: true },
+    { label: "tool-only", params: ["tools"], expected: false },
+  ])(
+    "a stored record without supportedParameters reads as unknown ($label)",
+    ({ params, expected }) => {
+      const first = validateCatalog({
+        ...doc(),
+        models: [
+          {
+            ...model(),
+            endpoints: [
+              {
+                provider_name: "Legacy",
+                tag: "legacy/fp8",
+                quantization: "fp8",
+                supported_parameters: params,
+              },
+            ],
+          },
+        ],
+      })
+      expect(first.ok).toBe(true)
+      if (!first.ok) return
+      expect(first.catalog.models[0].endpoints?.[0]?.supportsReasoningEffort).toBe(expected)
+      const stored = JSON.parse(JSON.stringify(first.catalog))
+      delete stored.models[0].endpoints[0].supportedParameters
+      const second = validateStoredCatalog(stored)
+      expect(second.ok).toBe(true)
+      if (!second.ok) return
+      expect(second.catalog.models[0].endpoints?.[0]).toMatchObject({
+        supportedParameters: null,
+        supportsReasoningEffort: null,
+      })
+    },
+  )
 
   test("round-trips a steering block: the provider sub-object unwraps on the way in and re-wraps on the way back", () => {
     const first = validateCatalog({ ...doc(), models: [{ ...model(), steering: steering() }] })

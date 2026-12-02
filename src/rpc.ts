@@ -73,6 +73,7 @@ export const ModelCompare = Rpc.define({
           capture: captureSchema,
           endpointInfo: endpointInfoSchema,
           steeringNote: { type: ["string", "null"] },
+          skippedNote: { type: ["string", "null"] },
           entries: {
             type: "array",
             items: {
@@ -108,7 +109,7 @@ export const ModelCompare = Rpc.define({
             },
           },
         },
-        required: ["text", "age", "capture", "endpointInfo", "steeringNote", "entries"],
+        required: ["text", "age", "capture", "endpointInfo", "steeringNote", "skippedNote", "entries"],
         additionalProperties: false,
       },
     },
@@ -122,6 +123,7 @@ export const ModelCompare = Rpc.define({
           age: { type: ["string", "null"] },
           capture: captureSchema,
           steeringNote: { type: ["string", "null"] },
+          skippedNote: { type: ["string", "null"] },
           entries: {
             type: "array",
             items: {
@@ -157,7 +159,7 @@ export const ModelCompare = Rpc.define({
             },
           },
         },
-        required: ["sessionID", "age", "capture", "steeringNote", "entries"],
+        required: ["sessionID", "age", "capture", "steeringNote", "skippedNote", "entries"],
         additionalProperties: false,
       },
     },

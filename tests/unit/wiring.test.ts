@@ -13,6 +13,7 @@ import { pinKey, type Pin } from "../../src/core/pins"
 import { DEFAULT_WEIGHTS, type Catalog, type Priority, type Sourced } from "../../src/core/types"
 import {
   docCacheKey,
+  DOC_CACHE_VERSION,
   localIdentity,
   remoteIdentity,
   writeCachedDoc,
@@ -51,6 +52,72 @@ const validated = validateCatalog(raw)
 if (!validated.ok) throw new Error(`test document is invalid: ${validated.reason}`)
 const DOC: Catalog = validated.catalog
 const raw_ = raw // the module-level document, for tests whose harness shadows `raw`
+
+// A two-model document where the higher-scored model is a constrained
+// tool-call decoder and the lower-scored one can generate text.
+const toolRaw = {
+  schema_version: 6,
+  generated_at: "2026-12-02T00:00:00+00:00",
+  models: [
+    {
+      id: "acme/tool",
+      name: "Acme Tool",
+      pricing: { blended_per_1m: 0 },
+      context: 1000000,
+      quality: null,
+      scores: {
+        quality: 0,
+        price: 1,
+        context: 0,
+        age: 1,
+        overall: { balanced: 0.9, price: 0.9, quality: 0.9 },
+      },
+      endpoints: [
+        {
+          provider_name: "Tool",
+          tag: "tool",
+          quantization: "unknown",
+          supported_parameters: ["tools", "tool_choice"],
+        },
+      ],
+    },
+    {
+      id: "acme/chat",
+      name: "Acme Chat",
+      pricing: { blended_per_1m: 0.5 },
+      context: 128000,
+      quality: 20,
+      scores: {
+        quality: 0.4,
+        price: 0.4,
+        context: 0.4,
+        age: 0.4,
+        overall: { balanced: 0.4, price: 0.4, quality: 0.4 },
+      },
+      endpoints: [
+        {
+          provider_name: "Chat",
+          tag: "chat",
+          quantization: "unknown",
+          supported_parameters: ["temperature"],
+        },
+      ],
+    },
+  ],
+}
+const toolChecked = validateCatalog(toolRaw)
+if (!toolChecked.ok) throw new Error(`tool-only test document is invalid: ${toolChecked.reason}`)
+const TOOL_DOC: Catalog = toolChecked.catalog
+const TOOL_ONLY_DOC: Catalog = {
+  ...TOOL_DOC,
+  models: TOOL_DOC.models.filter((model) => model.id === "acme/tool"),
+}
+const EMPTY_DOC: Catalog = {
+  generatedAt: "2026-12-02T00:00:00+00:00",
+  weights: {},
+  rankings: {},
+  models: [],
+}
 
 // The same single-model document with a steering block on its only model —
 // the catalog the steering-injection tests seed (validateCatalog unwraps the
@@ -113,6 +180,16 @@ function sourced(acquiredAt: number): Sourced {
 function acquired(acquiredAt = NOW): Acquired {
   return {
     sourced: sourced(acquiredAt),
+    source: "remote",
+    identity: REMOTE_IDENTITY,
+    fromCache: false,
+    warnings: [],
+  }
+}
+
+function acquiredDoc(doc: Catalog, acquiredAt = NOW): Acquired {
+  return {
+    sourced: { doc, acquiredAt },
     source: "remote",
     identity: REMOTE_IDENTITY,
     fromCache: false,
@@ -626,7 +703,7 @@ describe("setup", () => {
       return { dispose: vi.fn(async () => {}) }
     })
     await ctx.storage.set(docCacheKey(localIdentity(null)), {
-      v: 2,
+      v: DOC_CACHE_VERSION,
       source: localIdentity(null),
       doc: { generatedAt: "x", models: "not-an-array" },
       acquiredAt: NOW,
@@ -635,6 +712,198 @@ describe("setup", () => {
     expect(aliasOf(byKey, "quality").enabled).toBe(false)
     const warns = warnSpy.mock.calls.map((call: unknown[]) => call.join(" "))
     expect(warns).toContainEqual(expect.stringContaining("discarding the cached catalog"))
+  })
+
+  test("a warm start skips an ineligible stored pin via the cached catalog", async () => {
+    const { ctx, raw } = makeCtx()
+    raw.model.list.mockReturnValue({
+      location: {},
+      data: [
+        { id: "acme/tool", providerID: "openrouter", enabled: true },
+        { id: "acme/chat", providerID: "openrouter", enabled: true },
+      ],
+    })
+    const { editor, byKey } = makeEditor([concrete("acme/tool"), concrete("acme/chat")])
+    raw.model.transform.mockImplementation(async (cb) => {
+      cb(editor)
+      return { dispose: vi.fn(async () => {}) }
+    })
+    await writeCachedDoc(ctx.storage, localIdentity(null), { doc: TOOL_DOC, acquiredAt: NOW })
+    await seedPin(ctx.storage, TOOL_DOC, "balanced", {
+      v: 1,
+      id: "acme/tool",
+      since: NOW - 1000,
+    })
+    let state!: WireState
+    await wire(ctx, {
+      ...deps(async () => { throw new Error("offline") }, fakeTimers()),
+      onState: (s) => {
+        state = s
+      },
+    })
+    // Clear the startup notice so the assertions below prove the background
+    // first refresh also kept the pin out, not just the setup pass.
+    warnSpy.mockClear()
+    await drain()
+
+    expect(aliasOf(byKey, "balanced").enabled).toBe(false)
+    expect(state.enabled.balanced).toBe(false)
+    expect(state.picks.balanced).toEqual({ id: null, fromFallback: false })
+    const warns = warnSpy.mock.calls.map((call: unknown[]) => call.join(" "))
+    expect(warns).toContainEqual(expect.stringContaining("pin skipped: acme/tool cannot generate text"))
+  })
+
+  test("a fresh tick with a tool-only first entry adopts the second", async () => {
+    const { ctx, raw } = makeCtx()
+    raw.model.list.mockReturnValue({
+      location: {},
+      data: [
+        { id: "acme/tool", providerID: "openrouter", enabled: true },
+        { id: "acme/chat", providerID: "openrouter", enabled: true },
+      ],
+    })
+    let state!: WireState
+    await wire(ctx, {
+      ...deps(async () => acquiredDoc(TOOL_DOC), fakeTimers()),
+      onState: (s) => {
+        state = s
+      },
+    })
+    await drain()
+
+    expect(state.enabled.balanced).toBe(true)
+    expect(state.picks.balanced).toEqual({ id: "acme/chat", fromFallback: false })
+  })
+
+  test("a refresh tick switches an ineligible stored pin to the eligible pick", async () => {
+    const { ctx, raw } = makeCtx()
+    raw.model.list.mockReturnValue({
+      location: {},
+      data: [
+        { id: "acme/tool", providerID: "openrouter", enabled: true },
+        { id: "acme/chat", providerID: "openrouter", enabled: true },
+      ],
+    })
+    await writeCachedDoc(ctx.storage, localIdentity(null), { doc: TOOL_DOC, acquiredAt: NOW })
+    await seedPin(ctx.storage, TOOL_DOC, "balanced", {
+      v: 1,
+      id: "acme/tool",
+      since: NOW - 1000,
+    })
+    let state!: WireState
+    await wire(ctx, {
+      ...deps(async () => acquiredDoc(TOOL_DOC), fakeTimers()),
+      onState: (s) => {
+        state = s
+      },
+    })
+    warnSpy.mockClear()
+    await drain()
+
+    expect(state.picks.balanced).toEqual({ id: "acme/chat", fromFallback: false })
+    const warns = warnSpy.mock.calls.map((call: unknown[]) => call.join(" "))
+    expect(warns).toContainEqual(
+      expect.stringContaining("pin switched: acme/tool → acme/chat (no text generation)"),
+    )
+  })
+
+  test("an all-tool-only catalog disables aliases and reports the skip", async () => {
+    const { ctx, raw, hookCallbacks, rpcHandlers } = makeCtx()
+    raw.model.list.mockReturnValue({
+      location: {},
+      data: [{ id: "acme/tool", providerID: "openrouter", enabled: true }],
+    })
+    await wire(ctx, deps(async () => acquiredDoc(TOOL_ONLY_DOC), fakeTimers()))
+    await drain()
+
+    await expect(
+      hookCallbacks[0]({
+        sessionID: "s1",
+        agent: "mc-quality",
+        model: { providerID: "openrouter", id: "model-compare/quality" },
+        kind: "primary",
+        request: {},
+      }),
+    ).rejects.toThrow(/no eligible ranking data/)
+
+    const report = (await rpcHandlers.report({ sessionID: "s1" })) as {
+      entries: unknown[]
+      skippedNote: string | null
+    }
+    expect(report.entries).toEqual([])
+    expect(report.skippedNote).toBe("Skipped: 1 model with no text generation")
+  })
+
+  test("an empty refresh tick does not resurrect an ineligible pin", async () => {
+    const { ctx, raw } = makeCtx()
+    raw.model.list.mockReturnValue({
+      location: {},
+      data: [{ id: "acme/tool", providerID: "openrouter", enabled: true }],
+    })
+    await writeCachedDoc(ctx.storage, localIdentity(null), { doc: TOOL_DOC, acquiredAt: NOW })
+    await seedPin(ctx.storage, TOOL_DOC, "balanced", {
+      v: 1,
+      id: "acme/tool",
+      since: NOW - 1000,
+    })
+    let state!: WireState
+    await wire(ctx, {
+      ...deps(async () => acquiredDoc(EMPTY_DOC), fakeTimers()),
+      onState: (s) => {
+        state = s
+      },
+    })
+    warnSpy.mockClear()
+    await drain()
+
+    expect(state.enabled.balanced).toBe(false)
+    expect(state.picks.balanced).toEqual({ id: null, fromFallback: false })
+    const warns = warnSpy.mock.calls.map((call: unknown[]) => call.join(" "))
+    expect(warns).toContainEqual(
+      expect.stringContaining("pin skipped: acme/tool cannot generate text"),
+    )
+  })
+
+  test("the report RPC carries skippedNote and never ranks the tool-only model", async () => {
+    const { ctx, rpcHandlers } = makeCtx()
+    await writeCachedDoc(ctx.storage, localIdentity(null), { doc: TOOL_DOC, acquiredAt: NOW })
+    await seedPin(ctx.storage, TOOL_DOC, "balanced", { v: 1, id: "acme/chat", since: NOW })
+    await wire(ctx, deps(async () => { throw new Error("offline") }, fakeTimers()))
+    await drain()
+
+    const report = (await rpcHandlers.report({ sessionID: "s1" })) as {
+      skippedNote: string | null
+      entries: Array<{ value: string }>
+    }
+    expect(report.skippedNote).toBe("Skipped: 1 model with no text generation")
+    expect(report.entries.some((entry) => entry.value === "acme/tool")).toBe(false)
+    expect(ModelCompare.methods.report.output.required).toContain("skippedNote")
+    expect(ModelCompare.events.report.schema.required).toContain("skippedNote")
+  })
+
+  test("the model-compare command emits skippedNote in the report event", async () => {
+    const { ctx, commands, rpcEmit } = makeCtx()
+    await writeCachedDoc(ctx.storage, localIdentity(null), { doc: TOOL_DOC, acquiredAt: NOW })
+    await seedPin(ctx.storage, TOOL_DOC, "balanced", { v: 1, id: "acme/chat", since: NOW })
+    await wire(ctx, deps(async () => { throw new Error("offline") }, fakeTimers()))
+    await drain()
+
+    const command = commands.find((candidate) => candidate.name === "model-compare")
+    expect(command).toBeDefined()
+    await command!.execute({ sessionID: "s1", prompt: { text: "" } })
+
+    const call = rpcEmit.mock.calls.find(([name]) => name === "report")
+    expect(call).toBeDefined()
+    const data = call![1] as Record<string, unknown>
+    expect(data.skippedNote).toBe("Skipped: 1 model with no text generation")
+    expect(Object.keys(data).sort()).toEqual([
+      "age",
+      "capture",
+      "entries",
+      "sessionID",
+      "skippedNote",
+      "steeringNote",
+    ])
   })
 
   test("no storage → all aliases disabled with the no-cached-ranking warning", async () => {
@@ -701,7 +970,7 @@ describe("refresh tick", () => {
       expect(storageMap.get(pinKeyFor(DOC, p))).toEqual({ v: 1, id: "acme/alpha", since: NOW })
     }
     expect(storageMap.get(docCacheKey(REMOTE_IDENTITY))).toEqual({
-      v: 2,
+      v: DOC_CACHE_VERSION,
       source: REMOTE_IDENTITY,
       doc: DOC,
       acquiredAt: NOW,
@@ -876,7 +1145,7 @@ describe("refresh tick", () => {
         kind: "primary",
         request: {},
       }),
-    ).rejects.toThrow(/no ranking data/)
+    ).rejects.toThrow(/no eligible ranking data/)
   })
 
   test("acquire failure → logged via console.error, never thrown", async () => {
@@ -906,7 +1175,7 @@ describe("state and registry stay consistent (F-10)", () => {
     request: {},
   }
   const guardMessage =
-    "model-compare: no ranking data for openrouter/model-compare/quality; set options.fallback or check the data source"
+    "model-compare: no eligible ranking data for openrouter/model-compare/quality; set options.fallback or check the data source"
 
   // acquire fails the kick-off tick (cold, nothing to adopt), then serves DOC.
   async function coldThenFresh() {
@@ -1051,7 +1320,7 @@ describe("guard hook", () => {
     expect(hookCallbacks).toHaveLength(3)
 
     await expect(hookCallbacks[0](primaryEvent())).rejects.toThrow(
-      "model-compare: no ranking data for openrouter/model-compare/quality; set options.fallback or check the data source",
+      "model-compare: no eligible ranking data for openrouter/model-compare/quality; set options.fallback or check the data source",
     )
   })
 
@@ -2785,7 +3054,7 @@ describe("commands", () => {
               provider_name: "Google",
               tag: "google-ai-studio",
               quantization: null,
-              supported_parameters: ["tools"],
+              supported_parameters: ["tools", "temperature"],
             },
           ],
           default_precision: null,
@@ -3346,7 +3615,7 @@ describe("tick reads pin buckets from storage (M1)", () => {
     }
     expect(state.sourced?.doc).toEqual(blindDoc)
     expect(harness.storageMap.get(docCacheKey(localIdentity(null)))).toEqual({
-      v: 2,
+      v: DOC_CACHE_VERSION,
       source: localIdentity(null),
       doc: blindDoc,
       acquiredAt: NOW - 1000,

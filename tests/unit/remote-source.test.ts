@@ -9,6 +9,7 @@ import { describe, expect, test } from "vitest"
 import { validateCatalog } from "../../src/core/catalog"
 import {
   docCacheKey,
+  DOC_CACHE_VERSION,
   remoteIdentity,
   writeCachedDoc,
   type Storage,
@@ -56,7 +57,7 @@ function memoryStorage(initial: Record<string, unknown> = {}) {
 }
 
 // Persist a record the way fetchRemote itself writes one: the validated
-// catalog plus the acquisition time under { v: 2 } (the v6-catalog doc-cache era).
+// catalog plus the acquisition time under { v: DOC_CACHE_VERSION }.
 async function seedCache(storage: Storage, acquiredAt: number, raw = doc()) {
   const validated = validateCatalog(raw)
   if (!validated.ok) throw new Error(`test document is invalid: ${validated.reason}`)
@@ -235,7 +236,7 @@ describe("fetchRemote", () => {
     expect(fetcher.calls()).toBe(1)
     // The record must be durable storage, i.e. written under doc/cache.
     expect(map.get(DOC_CACHE_KEY)).toEqual({
-      v: 2,
+      v: DOC_CACHE_VERSION,
       source: remoteIdentity(REMOTE_URL),
       doc: expected.catalog,
       acquiredAt: NOW,
@@ -273,7 +274,7 @@ describe("fetchRemote", () => {
     expect(result).toEqual({ doc: expected.catalog, acquiredAt: NOW + TTL, fromCache: false, warnings: [] })
     expect(fetcher.calls()).toBe(1)
     expect(map.get(DOC_CACHE_KEY)).toEqual({
-      v: 2,
+      v: DOC_CACHE_VERSION,
       source: remoteIdentity(REMOTE_URL),
       doc: expected.catalog,
       acquiredAt: NOW + TTL,
@@ -362,7 +363,11 @@ describe("fetchRemote", () => {
     // rejection itself is covered by storage.test.ts's dedicated v1-era test;
     // this test must stay past the version gate to keep the doc-shape path
     // covered.
-    map.set(DOC_CACHE_KEY, { v: 2, source: remoteIdentity(REMOTE_URL), acquiredAt: NOW }) // corrupt: no doc at all
+    map.set(DOC_CACHE_KEY, {
+      v: DOC_CACHE_VERSION,
+      source: remoteIdentity(REMOTE_URL),
+      acquiredAt: NOW,
+    }) // corrupt: no doc at all
     const fetcher = fetchFails(new Error("network down"))
 
     const reason = await rejectionOf(
@@ -417,7 +422,7 @@ describe("fetchRemote", () => {
     expect(result.fromCache).toBe(false)
     expect(result.doc.models).toEqual([])
     expect(map.get(DOC_CACHE_KEY)).toEqual({
-      v: 2,
+      v: DOC_CACHE_VERSION,
       source: remoteIdentity(REMOTE_URL),
       doc: seeded,
       acquiredAt: staleAt,

@@ -338,6 +338,7 @@ export function createTick(
     const next = planPicks({
       config,
       doc: usable?.sourced.doc ?? null,
+      eligibilityDoc: usable?.sourced.doc ?? state.sourced?.doc ?? null,
       runnable,
       pins: pinsForPlan,
       now: tickNow,

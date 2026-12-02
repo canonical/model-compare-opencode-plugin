@@ -2,6 +2,8 @@
 // Pin rules and the resolution chain (design §7, §9) plus the versioned
 // storage record helpers. `resolve` is pure: runnability, the stored pin, and
 // the clock all arrive as inputs, so every rule is tested without I/O.
+import { readFileSync } from "node:fs"
+import { validateCatalog } from "../../src/core/catalog"
 import type { ModelEntry, Weights } from "../../src/core/types"
 import { fnv1aHex, pinKey, resolve, type Pin, type ResolveInput, type ResolveResult } from "../../src/core/pins"
 import {
@@ -401,5 +403,115 @@ describe("storage records", () => {
     expect(docCacheKey(remote)).not.toBe(docCacheKey(remoteIdentity("https://b.example/catalog.json")))
     expect(docCacheKey(localIdentity(null))).not.toBe(docCacheKey(localIdentity("/dev/model_compare.py")))
     expect(docCacheKey(localIdentity(null))).not.toBe(docCacheKey(remote))
+  })
+})
+
+describe("resolve — text-generation eligibility", () => {
+  function toolOnly(id: string, quality: number): ModelEntry {
+    return {
+      ...entry(id, quality),
+      endpoints: [
+        {
+          providerName: "Tool",
+          tag: "tool",
+          quantization: "unknown",
+          supportsReasoningEffort: false,
+          supportedParameters: ["tools", "tool_choice"],
+        },
+      ],
+    }
+  }
+
+  test("a fresh catalog picks the first eligible candidate", () => {
+    const r = resolveOver({
+      catalog: catalog([toolOnly("a/bad", 0.9), entry("a/good", 0.4)], ["a/bad", "a/good"]),
+    })
+    expect(r.targetId).toBe("a/good")
+    expect(r.source).toBe("pick")
+  })
+
+  test("an ineligible stored pin switches with the no-text notice", () => {
+    const r = resolveOver({
+      catalog: catalog([toolOnly("a/bad", 0.9), entry("a/good", 0.4)], ["a/bad", "a/good"]),
+      stored: pin("a/bad", NOW - 1000),
+    })
+    expect(r.targetId).toBe("a/good")
+    expect(r.notices).toContain("pin switched: a/bad → a/good (no text generation)")
+  })
+
+  test("an ineligible pin is skipped when no eligible candidate exists", () => {
+    const r = resolveOver({
+      catalog: catalog([toolOnly("a/bad", 0.9)], ["a/bad"]),
+      stored: pin("a/bad", NOW - 1000),
+    })
+    expect(r.targetId).toBeNull()
+    expect(r.source).toBe("none")
+    expect(r.notices).toContain("pin skipped: a/bad cannot generate text")
+  })
+
+  test("unrunnable takes precedence over ineligible", () => {
+    const r = resolveOver({
+      catalog: catalog([toolOnly("a/bad", 0.9)], ["a/bad"]),
+      stored: pin("a/bad", NOW - 1000),
+      runnable: () => false,
+    })
+    expect(r.targetId).toBeNull()
+    expect(r.notices).toContain("pin skipped: a/bad is not runnable")
+    expect(r.notices).not.toContain("pin skipped: a/bad cannot generate text")
+  })
+
+  test("rule (a) keeps the unsuffixed switch when the pin is unrunnable and ineligible", () => {
+    const r = resolveOver({
+      catalog: catalog([toolOnly("a/bad", 0.9), entry("a/good", 0.4)], ["a/bad", "a/good"]),
+      stored: pin("a/bad", NOW - 1000),
+      runnable: (id) => id === "a/good",
+    })
+    expect(r.targetId).toBe("a/good")
+    expect(r.notices).toContain("pin switched: a/bad → a/good")
+    expect(r.notices).not.toContain("pin switched: a/bad → a/good (no text generation)")
+  })
+
+  test("a null catalog uses eligibilityDoc to skip an ineligible pin", () => {
+    const r = resolveOver({
+      catalog: null,
+      eligibilityDoc: catalog([toolOnly("a/bad", 0.9)], ["a/bad"]),
+      stored: pin("a/bad", NOW - 1000),
+    })
+    expect(r.targetId).toBeNull()
+    expect(r.source).toBe("none")
+    expect(r.notices).toContain("pin skipped: a/bad cannot generate text")
+  })
+
+  test("a null catalog with no eligibilityDoc still trusts a runnable pin", () => {
+    const r = resolveOver({
+      catalog: null,
+      eligibilityDoc: null,
+      stored: pin("a/bad", NOW - 1000),
+    })
+    expect(r.targetId).toBe("a/bad")
+    expect(r.source).toBe("pin")
+  })
+
+  test("a fresh catalog wins over an explicit null eligibilityDoc", () => {
+    const r = resolveOver({
+      catalog: catalog([toolOnly("a/bad", 0.9)], ["a/bad"]),
+      eligibilityDoc: null,
+      stored: pin("a/bad", NOW - 1000),
+    })
+    expect(r.targetId).toBeNull()
+    expect(r.notices).toContain("pin skipped: a/bad cannot generate text")
+  })
+
+  test("the regression fixture switches the tool-only pin to the chat model", () => {
+    const raw = JSON.parse(readFileSync("fixtures/catalog-tool-only.json", "utf8"))
+    const parsed = validateCatalog(raw)
+    expect(parsed.ok).toBe(true)
+    if (!parsed.ok) return
+    const r = resolveOver({
+      catalog: parsed.catalog,
+      stored: pin("acme/tool", NOW - 1000),
+    })
+    expect(r.targetId).toBe("acme/chat")
+    expect(r.notices).toContain("pin switched: acme/tool → acme/chat (no text generation)")
   })
 })

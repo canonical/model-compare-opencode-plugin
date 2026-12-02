@@ -1,0 +1,88 @@
+{
+  "schema_version": 6,
+  "generated_at": "2026-12-02T00:00:00+00:00",
+  "parameters": {
+    "weights": {
+      "balanced": { "quality": 0.4, "price": 0.4, "context": 0.1, "age": 0.1 },
+      "price": { "quality": 0.2, "price": 0.6, "context": 0.1, "age": 0.1 },
+      "quality": { "quality": 0.6, "price": 0.2, "context": 0.1, "age": 0.1 }
+    }
+  },
+  "rankings": {
+    "balanced": ["acme/tool", "acme/chat"],
+    "price": ["acme/tool", "acme/chat"],
+    "quality": ["acme/tool", "acme/chat"]
+  },
+  "models": [
+    {
+      "id": "acme/tool",
+      "name": "Acme Tool",
+      "pricing": { "blended_per_1m": 0 },
+      "context": 1000000,
+      "quality": null,
+      "quality_effort": null,
+      "reasoning": {
+        "default_effort": "none",
+        "supported_efforts": [],
+        "default_enabled": null,
+        "mandatory": null,
+        "supports_max_tokens": null,
+        "preferred_effort": null,
+        "effort_basis": null,
+        "highest_supported": null,
+        "depths": [],
+        "aa_unlabeled": null
+      },
+      "scores": {
+        "quality": 0,
+        "price": 1,
+        "context": 0,
+        "age": 1,
+        "overall": { "balanced": 0.9, "price": 0.9, "quality": 0.9 }
+      },
+      "endpoints": [
+        {
+          "provider_name": "Tool",
+          "tag": "tool",
+          "quantization": "unknown",
+          "supported_parameters": ["tools", "tool_choice"]
+        }
+      ]
+    },
+    {
+      "id": "acme/chat",
+      "name": "Acme Chat",
+      "pricing": { "blended_per_1m": 0.5 },
+      "context": 128000,
+      "quality": null,
+      "quality_effort": null,
+      "reasoning": {
+        "default_effort": "none",
+        "supported_efforts": [],
+        "default_enabled": null,
+        "mandatory": null,
+        "supports_max_tokens": null,
+        "preferred_effort": null,
+        "effort_basis": null,
+        "highest_supported": null,
+        "depths": [],
+        "aa_unlabeled": null
+      },
+      "scores": {
+        "quality": 0.4,
+        "price": 0.4,
+        "context": 0.4,
+        "age": 0.4,
+        "overall": { "balanced": 0.4, "price": 0.4, "quality": 0.4 }
+      },
+      "endpoints": [
+        {
+          "provider_name": "Chat",
+          "tag": "chat",
+          "quantization": "unknown",
+          "supported_parameters": ["temperature"]
+        }
+      ]
+    }
+  ]
+}

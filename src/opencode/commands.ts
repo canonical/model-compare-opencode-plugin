@@ -7,6 +7,7 @@
 // The data age is the plugin's own acquisition time of the document (§5, §9),
 // not upstream's `generated_at`.
 
+import { isTextGenerationCapable } from "../core/eligibility"
 import { effectiveWeights, overallScore } from "../core/rank"
 import { formatDepthAlternative, isSelectableDepth } from "../core/reasoning"
 import type {
@@ -212,6 +213,15 @@ function alternativeSuffix(model: ModelEntry | undefined): string {
   return label === "" ? "" : ` · alt ${label}`
 }
 
+// The report footer's eligibility summary: how many catalog entries are known
+// to be incapable of generating text. Null when none, so the footer omits the
+// line rather than printing a zero.
+export function skippedNote(doc: Catalog): string | null {
+  const count = doc.models.filter((model) => !isTextGenerationCapable(model)).length
+  if (count === 0) return null
+  return `Skipped: ${count} model${count === 1 ? "" : "s"} with no text generation`
+}
+
 // §10: /model-compare's report. `ranks` arrives already ranked, top-first
 // (under the same overrides, see ReportContext), and only the top 5 per
 // priority are rendered; a ranked id absent from the catalog still takes its
@@ -278,6 +288,8 @@ export function formatReport(
   // `report` RPC's `text`; `capture` + `endpointInfo` power the `alt+e` toast).
   const note = steeringNote(sourced.doc, context.picks, context.enabled)
   if (note !== null) lines.push(note)
+  const skipped = skippedNote(sourced.doc)
+  if (skipped !== null) lines.push(skipped)
   const lastResponse = lastResponseLine(context.capture)
   if (lastResponse !== null) lines.push(lastResponse)
   return lines.join("\n")

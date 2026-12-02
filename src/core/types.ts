@@ -68,6 +68,10 @@ export type ModelEntry = {
     tag: string
     quantization: string | null
     supportsReasoningEffort?: boolean | null
+    // Sanitized copy of the raw supported_parameters list; null when the raw
+    // field is absent or invalid. Kept for the text-generation eligibility
+    // guard and for the stored-catalog round trip (null vs [] vs absent).
+    supportedParameters?: string[] | null
   }>
   // The model's derived default precision (v6 `default_precision`), used to
   // mark an endpoint's quantization as default/sub-default/above-default.

@@ -43,6 +43,7 @@ import {
   humanizeAge,
   reportEntries,
   sanitizeCatalogText,
+  skippedNote,
   steeringNote,
 } from "./opencode/commands"
 import { ModelCompare } from "./rpc"
@@ -530,7 +531,14 @@ export async function wire(ctx: PluginCtx, deps: WireDeps = {}): Promise<() => v
     // The runnable set is only needed when something could use it.
     const needsRunnable = Object.keys(state.pins).length > 0 || config.fallback !== null
     const runnable = needsRunnable ? await runnableSet(ctx) : new Set<string>()
-    const plan = planPicks({ config, doc: null, runnable, pins: state.pins, now: now() })
+    const plan = planPicks({
+      config,
+      doc: null,
+      eligibilityDoc: cached?.doc ?? null,
+      runnable,
+      pins: state.pins,
+      now: now(),
+    })
     adoptPlan(state, plan, true)
     for (const notice of plan.notices) console.warn("[model-compare]", notice)
 
@@ -987,7 +995,9 @@ export async function wire(ctx: PluginCtx, deps: WireDeps = {}): Promise<() => v
     }
     const steeringNoteFor =
       state.sourced === null ? null : steeringNote(state.sourced.doc, state.picks, state.enabled)
-    return { capture, steeringNote: steeringNoteFor, endpointInfo }
+    const skippedNoteFor =
+      state.sourced === null ? null : skippedNote(state.sourced.doc)
+    return { capture, steeringNote: steeringNoteFor, skippedNote: skippedNoteFor, endpointInfo }
   }
 
   rpcRegistration = await ctx.rpc.register(ModelCompare, {
@@ -1116,6 +1126,7 @@ export async function wire(ctx: PluginCtx, deps: WireDeps = {}): Promise<() => v
               age: null,
               capture: footer.capture,
               steeringNote: footer.steeringNote,
+              skippedNote: footer.skippedNote,
               entries: [],
             })
           } catch {
@@ -1141,6 +1152,7 @@ export async function wire(ctx: PluginCtx, deps: WireDeps = {}): Promise<() => v
             age: humanizeAge(Date.now() - sourced.acquiredAt),
             capture: footer.capture,
             steeringNote: footer.steeringNote,
+            skippedNote: footer.skippedNote,
             entries: reportEntries(sourced, ranks, context),
           })
         } catch {

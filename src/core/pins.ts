@@ -3,6 +3,7 @@
 // decision logic over a validated Catalog — no I/O, no OpenCode imports; the
 // caller supplies runnability, the stored pin, and the clock.
 
+import { isTextGenerationCapable } from "./eligibility"
 import type { Catalog, Priority, Weights } from "./types"
 import { fnv1aHex } from "./hash"
 import { effectiveWeights, overallScore, rankModels } from "./rank"
@@ -13,6 +14,10 @@ export type Pin = { v: 1; id: string; since: number }
 
 export type ResolveInput = {
   catalog: Catalog | null
+  // A catalog to test a stored pin's text-generation eligibility against when
+  // `catalog` is null (warm start, failed or empty refresh). It never ranks or
+  // adopts picks. Omitted means `catalog`; null means no catalog at all.
+  eligibilityDoc?: Catalog | null
   p: Priority
   override?: Partial<Weights>
   // True when OpenCode lists `openrouter/<id>` as an enabled model (§7.1).
@@ -82,13 +87,34 @@ export function resolve(input: ResolveInput): ResolveResult {
   const { catalog, p, override, runnable, fallback, stored, now, pinDays, minLead } = input
   const notices: string[] = []
 
-  // Without a fresh catalog (§9): stored pin (if runnable) → fallback (if
-  // runnable) → none. No rank-related notices — there is no ranking here.
+  // A stored pin may be tested against a catalog other than the one used for
+  // ranking: on a warm start or failed/empty refresh `catalog` is null while
+  // the last-known-good document is still available. `eligibilityDoc` is used
+  // ONLY for the stored-pin check; it never re-ranks or adopts a new pick.
+  // A fresh catalog always wins when both are present.
+  const eligibilityDoc = catalog ?? input.eligibilityDoc ?? null
+  const eligibilityById =
+    eligibilityDoc === null ? null : new Map(eligibilityDoc.models.map((m) => [m.id, m]))
+  const storedEligibilityEntry =
+    stored === null ? null : (eligibilityById?.get(stored.id) ?? null)
+  const storedEligible =
+    stored === null ||
+    storedEligibilityEntry === null ||
+    isTextGenerationCapable(storedEligibilityEntry)
+  const pinIneligible = stored !== null && !storedEligible
+
+  // Without a fresh catalog (§9): stored pin (if runnable and eligible) →
+  // fallback (if runnable) → none. No rank-related notices — there is no
+  // ranking here. A true cold start has no eligibility document either, so a
+  // runnable pin stays trusted exactly as before.
   if (catalog === null) {
-    if (stored && runnable(stored.id)) {
+    if (stored && runnable(stored.id) && storedEligible) {
       return { targetId: stored.id, source: "pin", pin: stored, persist: false, notices }
     }
-    if (stored) notices.push(`pin skipped: ${stored.id} is not runnable`)
+    if (stored) {
+      if (!runnable(stored.id)) notices.push(`pin skipped: ${stored.id} is not runnable`)
+      else if (!storedEligible) notices.push(`pin skipped: ${stored.id} cannot generate text`)
+    }
     return fallbackOrNone(fallback, runnable, stored, notices)
   }
 
@@ -102,12 +128,16 @@ export function resolve(input: ResolveInput): ResolveResult {
   const best = ranked.find((id) => runnable(id)) ?? null
 
   // §9 when the fresh rules yield no runnable candidate: same chain as the
-  // no-catalog path.
+  // no-catalog path, but a stored pin the fresh catalog proves ineligible is
+  // skipped rather than resurrected.
   if (best === null) {
-    if (stored && runnable(stored.id)) {
+    if (stored && runnable(stored.id) && storedEligible) {
       return { targetId: stored.id, source: "pin", pin: stored, persist: false, notices }
     }
-    if (stored) notices.push(`pin skipped: ${stored.id} is not runnable`)
+    if (stored) {
+      if (!runnable(stored.id)) notices.push(`pin skipped: ${stored.id} is not runnable`)
+      else if (!storedEligible) notices.push(`pin skipped: ${stored.id} cannot generate text`)
+    }
     return fallbackOrNone(fallback, runnable, stored, notices)
   }
 
@@ -125,11 +155,17 @@ export function resolve(input: ResolveInput): ResolveResult {
 
   const pinEntry = byId.get(stored.id) ?? null
 
-  // (a) The pinned model is not runnable, or has left the pool — §7.4 says
-  // switch to the best candidate now. (A ranking entry outside the pool could
-  // still name the pin id; that degenerates into a same-id re-adoption.)
-  if (!runnable(stored.id) || pinEntry === null) {
-    if (best !== stored.id) notices.push(`pin switched: ${stored.id} → ${best}`)
+  // (a) The pinned model is not runnable, has left the pool, or is known to
+  // be incapable of generating text — §7.4 says switch to the best candidate
+  // now. (A ranking entry outside the pool could still name the pin id; that
+  // degenerates into a same-id re-adoption.) Runnability is checked first so
+  // an unrunnable, ineligible pin keeps the existing notice.
+  const unpickable = !runnable(stored.id) || pinEntry === null
+  if (unpickable || pinIneligible) {
+    if (best !== stored.id) {
+      const suffix = !unpickable && pinIneligible ? " (no text generation)" : ""
+      notices.push(`pin switched: ${stored.id} → ${best}${suffix}`)
+    }
     return adopt(best)
   }
 

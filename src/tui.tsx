@@ -194,10 +194,20 @@ function rowsHeight(rows: readonly ListRow[], upto: number = rows.length): numbe
 // down — without this cap an uncapped list overflows the viewport at large
 // font sizes (the report dialog did exactly that). Exported for the unit
 // rig.
-export function cappedRowsHeight(contentLines: number, terminalHeight: number): number {
+export function cappedRowsHeight(
+  contentLines: number,
+  terminalHeight: number,
+  extraFooterLines = 0,
+): number {
   return Math.min(
     contentLines,
-    Math.max(1, Math.min(Math.floor(terminalHeight / 2) - 3, terminalHeight - 12)),
+    Math.max(
+      1,
+      Math.min(
+        Math.floor(terminalHeight / 2) - 3,
+        terminalHeight - 12 - Math.max(0, extraFooterLines),
+      ),
+    ),
   )
 }
 
@@ -395,6 +405,14 @@ function toSteeringNote(raw: unknown): string | null {
   return clean === "" ? null : clean
 }
 
+// The footer's skipped-models note, normalized and flattened at the trust
+// boundary exactly like the steering note. Missing values become null.
+function toSkippedNote(raw: unknown): string | null {
+  if (typeof raw !== "string") return null
+  const clean = sanitizeCatalogText(raw)
+  return clean === "" ? null : clean
+}
+
 // The report payload's age label, sanitized at the trust boundary (F-20).
 function toAge(raw: unknown): string | null {
   if (typeof raw !== "string") return null
@@ -576,6 +594,7 @@ export default Plugin.define({
       age: string | null
       entries: ReportEntry[]
       steeringNote: string | null
+      skippedNote: string | null
     } | null>(null)
     // The masked-switch warning's hand-off, for the same ownerless-callback
     // reason: the warning can be triggered by the /use-best RPC event (and by
@@ -1104,7 +1123,11 @@ export default Plugin.define({
                 // frame it waits for is the one that lays these rows out.
                 if (initial > 0) revealOnFrame(true)
               }}
-              maxHeight={cappedRowsHeight(rowsHeight(rows), terminalSize().height)}
+              maxHeight={cappedRowsHeight(
+                rowsHeight(rows),
+                terminalSize().height,
+                Math.max(0, footerLines.length - 2),
+              )}
               paddingLeft={1}
               paddingRight={1}
               scrollbarOptions={{ visible: false }}
@@ -1347,9 +1370,21 @@ export default Plugin.define({
       // placeholder. (The last-response line was removed: it overflowed the
       // dialog's padding and made the picker too tall.)
       steeringNote: string | null
+      // The eligibility summary when the catalog skipped tool-only models.
+      skippedNote: string | null
     }): void {
       if (data.entries.length === 0) {
-        notify("no ranking data available yet", "error")
+        // A non-empty catalog can have zero eligible ranks. Say why instead
+        // of claiming there is no ranking data at all. Sanitize here too:
+        // the transport normally does it, but this branch renders the note
+        // directly in a toast.
+        const cleanSkipped =
+          data.skippedNote === null ? null : sanitizeCatalogText(data.skippedNote)
+        if (cleanSkipped !== null && cleanSkipped !== "") {
+          notify(`no eligible ranking data: ${cleanSkipped}`, "error")
+        } else {
+          notify("no ranking data available yet", "error")
+        }
         return
       }
       // Reset only on the dialog-arming path: an empty report owns no UI, so
@@ -1507,6 +1542,10 @@ export default Plugin.define({
         const cleanNote = sanitizeCatalogText(data.steeringNote)
         if (cleanNote !== "") footerLines.push(cleanNote)
       }
+      if (data.skippedNote !== null) {
+        const cleanSkipped = sanitizeCatalogText(data.skippedNote)
+        if (cleanSkipped !== "") footerLines.push(cleanSkipped)
+      }
       if (
         data.entries.some(
           (entry) => entry.effortBasis === "unlabeled" && sanitizeCatalogText(entry.effort) !== "",
@@ -1577,6 +1616,7 @@ export default Plugin.define({
           age?: unknown
           entries?: unknown
           steeringNote?: unknown
+          skippedNote?: unknown
         }
       }
       if (event.type !== REPORT_EVENT) return
@@ -1595,6 +1635,7 @@ export default Plugin.define({
         age: toAge(data.age),
         entries,
         steeringNote: toSteeringNote(data.steeringNote),
+        skippedNote: toSkippedNote(data.skippedNote),
       })
     })
 
@@ -1803,13 +1844,19 @@ export default Plugin.define({
           )
           if (disposed || seq !== reportRequestSeq || currentSessionID() !== null) return
           const data = report as
-            | { age?: unknown; entries?: unknown; steeringNote?: unknown }
+            | {
+                age?: unknown
+                entries?: unknown
+                steeringNote?: unknown
+                skippedNote?: unknown
+              }
             | undefined
           showReportDialog({
             sessionID: null,
             age: toAge(data?.age),
             entries: toReportEntries(data?.entries),
             steeringNote: toSteeringNote(data?.steeringNote),
+            skippedNote: toSkippedNote(data?.skippedNote),
           })
         } catch (error) {
           if (!disposed && seq === reportRequestSeq && currentSessionID() === null) {

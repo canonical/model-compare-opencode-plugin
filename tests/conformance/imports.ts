@@ -79,7 +79,7 @@ DANGEROUS_GETATTR_ATTRS = {
 
 # The one non-literal getattr shape the audit accepts: a plain class-method
 # proxy wrapper whose sole body statement is \`return getattr(self.<attr>, name)\`
-# (vendored 0.7.13's bounded redirect file wrapper). Everything else must use a
+# (vendored 0.7.13+ bounded redirect file wrapper). Everything else must use a
 # literal attribute name or is a violation.
 def is_proxy_delegation(node):
     if (

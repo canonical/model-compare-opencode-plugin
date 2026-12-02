@@ -9,7 +9,8 @@
 import { spawn } from "node:child_process"
 import { readFileSync } from "node:fs"
 import { validateCatalog, validateStoredCatalog } from "../../src/core/catalog"
-import { effectiveWeights, overallScore } from "../../src/core/rank"
+import { isTextGenerationCapable } from "../../src/core/eligibility"
+import { effectiveWeights, overallScore, rankModels } from "../../src/core/rank"
 import { reasoningEffortFor } from "../../src/core/steering"
 import { formatReport, reportEntries } from "../../src/opencode/commands"
 import type { Catalog, Priority } from "../../src/core/types"
@@ -19,7 +20,7 @@ type CanaryResult = { ok: true; models: number } | { ok: false; reason: string }
 
 const VENDOR_SCRIPT = "vendor/model_compare.py"
 const UPSTREAM_META = "vendor/UPSTREAM.json"
-// Recorded at v0.7.0 (schema v6); v6 stayed additive through v0.7.13, so
+// Recorded at v0.7.0 (schema v6); v6 stayed additive through v0.7.14, so
 // this remains the contract fixture.
 const TAGGED_FIXTURE = "fixtures/catalog-v0.7.0.json"
 const PRIORITIES: Priority[] = ["balanced", "price", "quality"]
@@ -203,6 +204,42 @@ models = [
             "supports_max_tokens": False,
         },
     },
+    {
+        "id": "acme/tool-only",
+        "canonical_slug": "acme/tool-only-20261201",
+        "name": "Acme: Tool Only",
+        "created": 1796133865,
+        "context_length": 1000000,
+        "supported_parameters": ["tools", "tool_choice"],
+        "architecture": {
+            "modality": "text->text",
+            "input_modalities": ["text"],
+            "output_modalities": ["text"],
+        },
+        "top_provider": {"max_completion_tokens": 900000},
+        "pricing": {
+            "prompt": "0",
+            "completion": "0",
+        },
+    },
+    {
+        "id": "acme/endpoint-tool-only",
+        "canonical_slug": "acme/endpoint-tool-only-20261202",
+        "name": "Acme: Endpoint Tool Only",
+        "created": 1796134000,
+        "context_length": 1000000,
+        "supported_parameters": ["tools", "tool_choice", "temperature"],
+        "architecture": {
+            "modality": "text->text",
+            "input_modalities": ["text"],
+            "output_modalities": ["text"],
+        },
+        "top_provider": {"max_completion_tokens": 900000},
+        "pricing": {
+            "prompt": "0.000001",
+            "completion": "0.000002",
+        },
+    },
 ]
 
 endpoint_Payloads = {
@@ -214,7 +251,7 @@ endpoint_Payloads = {
             "context_length": 1048576,
             "max_completion_tokens": 65536,
             "status": 0,
-            "supported_parameters": ["tools", "tool_choice", "reasoning_effort"],
+            "supported_parameters": ["tools", "tool_choice", "reasoning_effort", "temperature"],
             "pricing": {
                 "prompt": "0.0000012",
                 "completion": "0.0000048",
@@ -238,7 +275,7 @@ endpoint_Payloads = {
             "context_length": 1048576,
             "max_completion_tokens": 32768,
             "status": 0,
-            "supported_parameters": ["tools", "tool_choice"],
+            "supported_parameters": ["tools", "tool_choice", "temperature"],
             "pricing": {
                 "prompt": "0.0000008",
                 "completion": "0.0000032",
@@ -253,7 +290,7 @@ endpoint_Payloads = {
             "context_length": 1000000,
             "max_completion_tokens": 16384,
             "status": 0,
-            "supported_parameters": ["tools", "tool_choice", "reasoning_effort"],
+            "supported_parameters": ["tools", "tool_choice", "reasoning_effort", "temperature"],
             "pricing": {
                 "prompt": "0.0000005",
                 "completion": "0.000002",
@@ -277,6 +314,36 @@ endpoint_Payloads = {
                         "input_cache_write": "0.0000006",
                     },
                 ],
+            },
+        }
+    ],
+    "acme/tool-only": [
+        {
+            "provider_name": "Tool",
+            "tag": "tool",
+            "quantization": "unknown",
+            "context_length": 1000000,
+            "max_completion_tokens": 900000,
+            "status": 0,
+            "supported_parameters": ["tools", "tool_choice"],
+            "pricing": {
+                "prompt": "0",
+                "completion": "0",
+            },
+        }
+    ],
+    "acme/endpoint-tool-only": [
+        {
+            "provider_name": "Tool",
+            "tag": "tool",
+            "quantization": "unknown",
+            "context_length": 1000000,
+            "max_completion_tokens": 900000,
+            "status": 0,
+            "supported_parameters": ["tools", "tool_choice"],
+            "pricing": {
+                "prompt": "0.000001",
+                "completion": "0.000002",
             },
         }
     ],
@@ -319,7 +386,7 @@ aa_entries = [
 exact, fuzzy = mc.build_aa_lookup(mc.dedupe_aa_entries_by_key(aa_entries))
 depth_lookup = mc.build_aa_depth_lookup(aa_entries)
 unlabeled_lookup = mc.build_aa_unlabeled_lookup(aa_entries)
-zdr_ids = {"acme/reasoner-pro", "z-ai/glm-unlabeled"}
+zdr_ids = {"acme/reasoner-pro", "z-ai/glm-unlabeled", "acme/tool-only", "acme/endpoint-tool-only"}
 discounts = {}
 aa_by_id = {}
 filtered = []
@@ -334,7 +401,14 @@ candidates, dropped = mc.build_candidates(
     zdr_strict_ids=zdr_ids,
     reasoning_by_id=reasoning_by_id,
 )
+# v0.7.14: a tool-call-only model must not enter the candidate pool.
+assert "acme/tool-only" not in {c["id"] for c in candidates}
+assert dropped.get("text generation") == 1, dropped
 candidates, extra_dropped = mc.apply_endpoint_pricing(candidates, args, filtered)
+# v0.7.14: a model whose only endpoint is tool-call-only must not be quoted,
+# even when its model-level parameters include a generation control.
+assert "acme/endpoint-tool-only" not in {c["id"] for c in candidates}
+assert extra_dropped.get("no_baseline_eligible_endpoint") == 1, extra_dropped
 dropped.update(extra_dropped)
 quality_by_id, quality_source_by_id = mc.resolve_quality(
     candidates,
@@ -373,21 +447,43 @@ doc = mc.build_catalog(
 print(json.dumps(doc))
 `
 
-test("offline build_catalog() with v0.7.3–v0.7.13 features passes validateCatalog, validateStoredCatalog, checkCanary, and score parity", async () => {
+test("offline build_catalog() with v0.7.3–v0.7.14 features passes validateCatalog, validateStoredCatalog, checkCanary, and score parity", async () => {
   const { code, stdout, stderr } = await runPythonOffline(OFFLINE_BUILD_CATALOG_PY)
   expect(code, stderr).toBe(0)
 
   const emitted = JSON.parse(stdout) as {
     schema_version: number
     models: Array<Record<string, any>>
+    rankings?: Record<string, string[]>
   }
   expect(emitted.schema_version).toBe(6)
 
-  // Verify the v0.7.3–v0.7.13 fields were actually produced by the vendored script.
+  // Verify the v0.7.3–v0.7.14 fields were actually produced by the vendored script.
   const scored = emitted.models.find((m) => m.id === "acme/reasoner-pro")
   const unlabeled = emitted.models.find((m) => m.id === "z-ai/glm-unlabeled")
   expect(scored).toBeDefined()
   expect(unlabeled).toBeDefined()
+  if (unlabeled === undefined) return
+
+  // A vendor-shaped catalog can contain a tool-call-only model: the vendor's
+  // tool-calling filter accepts it, and the plugin's guard must reject it.
+  const toolOnly = structuredClone(unlabeled) as Record<string, any>
+  toolOnly.id = "acme/tool-only"
+  toolOnly.name = "Acme Tool Only"
+  toolOnly.endpoints = [
+    {
+      provider_name: "Tool",
+      tag: "tool",
+      quantization: "unknown",
+      supported_parameters: ["tools", "tool_choice"],
+    },
+  ]
+  emitted.models.push(toolOnly)
+  emitted.rankings = {
+    balanced: ["acme/tool-only", "acme/reasoner-pro", "z-ai/glm-unlabeled"],
+    price: ["acme/tool-only", "z-ai/glm-unlabeled", "acme/reasoner-pro"],
+    quality: ["acme/tool-only", "acme/reasoner-pro", "z-ai/glm-unlabeled"],
+  }
   expect(scored?.max_output_tokens).toBe(65536)
   expect(scored?.input_modalities).toEqual(["text", "image"])
   expect(scored?.pricing.input_cache_read_per_1m).toBeTypeOf("number")
@@ -416,11 +512,15 @@ test("offline build_catalog() with v0.7.3–v0.7.13 features passes validateCata
   const { checkCanary } = (await import(
     new URL("../../scripts/canary-check.mjs", import.meta.url).href
   )) as { checkCanary: (doc: unknown) => CanaryResult }
-  expect(checkCanary(emitted)).toEqual({ ok: true, models: 2 })
+  expect(checkCanary(emitted)).toEqual({ ok: true, models: 3 })
 
   const checked = validateCatalog(emitted)
   expect(checked.ok, checked.ok ? "" : checked.reason).toBe(true)
   if (!checked.ok) return
+
+  const guardById = new Map(checked.catalog.models.map((model) => [model.id, model]))
+  expect(isTextGenerationCapable(guardById.get("acme/reasoner-pro")!)).toBe(true)
+  expect(isTextGenerationCapable(guardById.get("acme/tool-only")!)).toBe(false)
 
   // projectReasoning strips display-only aa_unlabeled; round-trip through JSON storage stays lossless.
   expect("aa_unlabeled" in (checked.catalog.models[0]?.reasoning ?? {})).toBe(false)
@@ -450,13 +550,17 @@ test("offline build_catalog() with v0.7.3–v0.7.13 features passes validateCata
   ).toBe("high")
 
   const ranks = {
-    balanced: ["acme/reasoner-pro", "z-ai/glm-unlabeled"],
-    price: ["z-ai/glm-unlabeled", "acme/reasoner-pro"],
-    quality: ["acme/reasoner-pro", "z-ai/glm-unlabeled"],
+    balanced: rankModels(checked.catalog, "balanced").ids,
+    price: rankModels(checked.catalog, "price").ids,
+    quality: rankModels(checked.catalog, "quality").ids,
+  }
+  for (const priority of PRIORITIES) {
+    expect(ranks[priority]).not.toContain("acme/tool-only")
   }
   const sourced = { doc: checked.catalog, acquiredAt: Date.now() }
   expect(formatReport(sourced, ranks)).toContain("z-ai/glm-unlabeled")
   expect(formatReport(sourced, ranks)).toContain("· high (assumed)")
+  expect(formatReport(sourced, ranks)).toContain("Skipped: 1 model with no text generation")
   const entries = reportEntries(sourced, ranks)
   const unlabeledEntry = entries.find((e) => e.id === "z-ai/glm-unlabeled")
   expect(unlabeledEntry).toMatchObject({ effort: "high", effortBasis: "unlabeled" })

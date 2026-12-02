@@ -350,7 +350,7 @@ describe("dynamicImportSites", () => {
     expect(dynamicImportSites("getattr(obj, '__imp' + 'ort__')").length).toBeGreaterThan(0)
     expect(dynamicImportSites("g = getattr\ng(obj, 'foo')").length).toBeGreaterThan(0)
     expect(dynamicImportSites("globals()['__builtins__']").length).toBeGreaterThan(0)
-    // The vendored 0.7.13 proxy wrapper's exact class-method shape is accepted:
+    // The vendored 0.7.13+ proxy wrapper's exact class-method shape is accepted:
     expect(
       dynamicImportSites(
         "class W:\n    def __getattr__(self, name: str):\n        return getattr(self._inner, name)\n",

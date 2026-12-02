@@ -257,3 +257,51 @@ describe("rankModels", () => {
     expect(ranked.ids).toEqual(["a/high", "a/low", "a/inf", "a/nan", "a/ninf"])
   })
 })
+
+describe("rankModels — text-generation eligibility", () => {
+  function withEndpoints(id: string, overall: number, params: string[]): ModelEntry {
+    return {
+      ...syntheticModel({ id, overall }),
+      endpoints: [
+        {
+          providerName: "P",
+          tag: "p",
+          quantization: "unknown",
+          supportsReasoningEffort: params.includes("reasoning_effort"),
+          supportedParameters: params,
+        },
+      ],
+    }
+  }
+  const toolOnly = (id: string, overall: number) => withEndpoints(id, overall, ["tools", "tool_choice"])
+  const chat = (id: string, overall: number) => withEndpoints(id, overall, ["temperature"])
+
+  test("a published ranking drops an ineligible first entry", () => {
+    const catalog = syntheticCatalog([toolOnly("a/tool", 0.9), chat("a/chat", 0.4)], {
+      rankings: { balanced: ["a/tool", "a/chat"] },
+    })
+    expect(rankModels(catalog, "balanced").ids).toEqual(["a/chat"])
+  })
+
+  test("the fallback ordering drops ineligible models", () => {
+    const catalog = syntheticCatalog([toolOnly("a/tool", 0.9), chat("a/chat", 0.4)])
+    expect(rankModels(catalog, "balanced").ids).toEqual(["a/chat"])
+  })
+
+  test("an all-ineligible pool returns an empty list", () => {
+    expect(rankModels(syntheticCatalog([toolOnly("a/tool", 0.9)]), "balanced").ids).toEqual([])
+  })
+
+  test("a custom predicate overrides the default", () => {
+    const catalog = syntheticCatalog([toolOnly("a/tool", 0.9)], {
+      rankings: { balanced: ["a/tool"] },
+    })
+    expect(rankModels(catalog, "balanced", undefined, () => true).ids).toEqual(["a/tool"])
+    expect(rankModels(catalog, "balanced", undefined, () => false).ids).toEqual([])
+  })
+
+  test("the regression fixture filters the tool-only first entry", () => {
+    const catalog = catalogFromFixture("fixtures/catalog-tool-only.json")
+    expect(rankModels(catalog, "price").ids).toEqual(["acme/chat"])
+  })
+})

@@ -41,6 +41,6 @@ export function guardDecision(
   const p = parseAliasRef(agentModel)
   if (kind !== "primary" || p === null || isEnabled(p)) return {}
   return {
-    error: `model-compare: no ranking data for openrouter/model-compare/${p}; set options.fallback or check the data source`,
+    error: `model-compare: no eligible ranking data for openrouter/model-compare/${p}; set options.fallback or check the data source`,
   }
 }

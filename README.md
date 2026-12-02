@@ -140,7 +140,7 @@ Aliases inherit variants from their current pick. If a refresh switches that pic
 
 ## Troubleshooting
 
-- **`model-compare: no ranking data for openrouter/model-compare/<p>`** — an agent configured with that alias tried to run a primary turn while the alias was disabled (including headless `opencode run --agent …`, where the guard still inspects the agent's frontmatter `model`). Configure `options.fallback` or check your network/Python setup. (Root-default sessions fall back to OpenCode's own choice instead of aborting.)
+- **`model-compare: no eligible ranking data for openrouter/model-compare/<p>`** — an agent configured with that alias tried to run a primary turn while the alias was disabled (including headless `opencode run --agent …`, where the guard still inspects the agent's frontmatter `model`). Configure `options.fallback` or check your network/Python setup. A catalog whose models are all known to lack text generation also disables the alias. (Root-default sessions fall back to OpenCode's own choice instead of aborting.)
 - **`Model unavailable: openrouter/model-compare/<p>`** — a subagent configured with that alias launched while the alias was disabled; OpenCode rejects the launch before any request starts.
 - **No aliases appear in the picker** — make sure the `openrouter` provider is connected in your OpenCode setup; the aliases are registered inside it.
 - **A pick change takes ~90–105 seconds to settle** — when a 30-minute refresh switches a pick, OpenCode reloads its provider, model, and agent registries; runs started mid-reload wait until it finishes.
