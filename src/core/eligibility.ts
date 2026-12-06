@@ -9,7 +9,7 @@
 
 import type { ModelEntry } from "./types"
 
-// Text-generation controls, mirroring upstream v0.7.14's
+// Text-generation controls, mirroring upstream v0.7.16's
 // TEXT_GENERATION_PARAMETERS exactly. `tools`, `tool_choice`,
 // `parallel_tool_calls` and `web_search_options` are deliberately absent:
 // they prove the model can call tools, not that it can answer. The
