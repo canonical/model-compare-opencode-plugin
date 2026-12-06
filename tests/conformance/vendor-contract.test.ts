@@ -20,7 +20,7 @@ type CanaryResult = { ok: true; models: number } | { ok: false; reason: string }
 
 const VENDOR_SCRIPT = "vendor/model_compare.py"
 const UPSTREAM_META = "vendor/UPSTREAM.json"
-// Recorded at v0.7.0 (schema v6); v6 stayed additive through v0.7.14, so
+// Recorded at v0.7.0 (schema v6); v6 stayed additive through v0.7.16, so
 // this remains the contract fixture.
 const TAGGED_FIXTURE = "fixtures/catalog-v0.7.0.json"
 const PRIORITIES: Priority[] = ["balanced", "price", "quality"]
@@ -240,18 +240,60 @@ models = [
             "completion": "0.000002",
         },
     },
+    {
+        "id": "acme/endpoint-no-none",
+        "canonical_slug": "acme/endpoint-no-none-20261203",
+        "name": "Acme: Endpoint Without None",
+        "created": 1796134200,
+        "context_length": 1000000,
+        "supported_parameters": ["tools", "tool_choice", "temperature"],
+        "architecture": {
+            "modality": "text->text",
+            "input_modalities": ["text"],
+            "output_modalities": ["text"],
+        },
+        "top_provider": {"max_completion_tokens": 900000},
+        "pricing": {
+            "prompt": "0.000002",
+            "completion": "0.000004",
+        },
+    },
+    {
+        "id": "acme/endpoint-no-modes",
+        "canonical_slug": "acme/endpoint-no-modes-20261204",
+        "name": "Acme: Endpoint Without Mode Map",
+        "created": 1796134300,
+        "context_length": 1000000,
+        "supported_parameters": ["tools", "tool_choice", "temperature"],
+        "architecture": {
+            "modality": "text->text",
+            "input_modalities": ["text"],
+            "output_modalities": ["text"],
+        },
+        "top_provider": {"max_completion_tokens": 900000},
+        "pricing": {
+            "prompt": "0.000003",
+            "completion": "0.000006",
+        },
+    },
 ]
 
 endpoint_Payloads = {
     "acme/reasoner-pro": [
         {
-            "provider_name": "Novita",
-            "tag": "novita/fp8",
+            "provider_name": "Acme",
+            "tag": "acme/fp8",
             "quantization": "fp8",
             "context_length": 1048576,
             "max_completion_tokens": 65536,
             "status": 0,
             "supported_parameters": ["tools", "tool_choice", "reasoning_effort", "temperature"],
+            "supports_tool_choice": {
+                "none": True,
+                "auto": True,
+                "required": True,
+                "function": True,
+            },
             "pricing": {
                 "prompt": "0.0000012",
                 "completion": "0.0000048",
@@ -270,15 +312,51 @@ endpoint_Payloads = {
         },
         {
             "provider_name": "OpenInference",
-            "tag": "open-inference/fp4",
-            "quantization": "fp4",
+            "tag": "open-inference/fp16",
+            "quantization": "fp16",
             "context_length": 1048576,
-            "max_completion_tokens": 32768,
+            "max_completion_tokens": 49152,
             "status": 0,
             "supported_parameters": ["tools", "tool_choice", "temperature"],
+            "supports_tool_choice": {
+                "none": True,
+                "auto": True,
+                "required": True,
+                "function": True,
+            },
             "pricing": {
                 "prompt": "0.0000008",
                 "completion": "0.0000032",
+                "input_cache_read": "0.0000001",
+                "input_cache_write": "0.00000125",
+                "overrides": [
+                    {
+                        "min_prompt_tokens": 128000,
+                        "prompt": "0.0000002",
+                        "completion": "0.0000025",
+                        "input_cache_read": "0.00000002",
+                        "input_cache_write": "0.00000025",
+                    }
+                ],
+            },
+        },
+        {
+            "provider_name": "Partner",
+            "tag": "partner/fp4",
+            "quantization": "fp4",
+            "context_length": 1048576,
+            "max_completion_tokens": 24576,
+            "status": 0,
+            "supported_parameters": ["tools", "tool_choice", "temperature"],
+            "supports_tool_choice": {
+                "none": True,
+                "auto": True,
+                "required": True,
+                "function": True,
+            },
+            "pricing": {
+                "prompt": "0.0000004",
+                "completion": "0.0000016",
             },
         },
     ],
@@ -291,6 +369,12 @@ endpoint_Payloads = {
             "max_completion_tokens": 16384,
             "status": 0,
             "supported_parameters": ["tools", "tool_choice", "reasoning_effort", "temperature"],
+            "supports_tool_choice": {
+                "none": True,
+                "auto": True,
+                "required": True,
+                "function": True,
+            },
             "pricing": {
                 "prompt": "0.0000005",
                 "completion": "0.000002",
@@ -326,6 +410,12 @@ endpoint_Payloads = {
             "max_completion_tokens": 900000,
             "status": 0,
             "supported_parameters": ["tools", "tool_choice"],
+            "supports_tool_choice": {
+                "none": True,
+                "auto": True,
+                "required": True,
+                "function": True,
+            },
             "pricing": {
                 "prompt": "0",
                 "completion": "0",
@@ -341,9 +431,51 @@ endpoint_Payloads = {
             "max_completion_tokens": 900000,
             "status": 0,
             "supported_parameters": ["tools", "tool_choice"],
+            "supports_tool_choice": {
+                "none": True,
+                "auto": True,
+                "required": True,
+                "function": True,
+            },
             "pricing": {
                 "prompt": "0.000001",
                 "completion": "0.000002",
+            },
+        }
+    ],
+    "acme/endpoint-no-none": [
+        {
+            "provider_name": "No None",
+            "tag": "no-none/fp8",
+            "quantization": "fp8",
+            "context_length": 1000000,
+            "max_completion_tokens": 900000,
+            "status": 0,
+            "supported_parameters": ["tools", "tool_choice", "temperature"],
+            "supports_tool_choice": {
+                "none": False,
+                "auto": True,
+                "required": True,
+                "function": True,
+            },
+            "pricing": {
+                "prompt": "0.000002",
+                "completion": "0.000004",
+            },
+        }
+    ],
+    "acme/endpoint-no-modes": [
+        {
+            "provider_name": "No Modes",
+            "tag": "no-modes/fp8",
+            "quantization": "fp8",
+            "context_length": 1000000,
+            "max_completion_tokens": 900000,
+            "status": 0,
+            "supported_parameters": ["tools", "tool_choice", "temperature"],
+            "pricing": {
+                "prompt": "0.000003",
+                "completion": "0.000006",
             },
         }
     ],
@@ -386,7 +518,14 @@ aa_entries = [
 exact, fuzzy = mc.build_aa_lookup(mc.dedupe_aa_entries_by_key(aa_entries))
 depth_lookup = mc.build_aa_depth_lookup(aa_entries)
 unlabeled_lookup = mc.build_aa_unlabeled_lookup(aa_entries)
-zdr_ids = {"acme/reasoner-pro", "z-ai/glm-unlabeled", "acme/tool-only", "acme/endpoint-tool-only"}
+zdr_ids = {
+    "acme/reasoner-pro",
+    "z-ai/glm-unlabeled",
+    "acme/tool-only",
+    "acme/endpoint-tool-only",
+    "acme/endpoint-no-none",
+    "acme/endpoint-no-modes",
+}
 discounts = {}
 aa_by_id = {}
 filtered = []
@@ -408,7 +547,11 @@ candidates, extra_dropped = mc.apply_endpoint_pricing(candidates, args, filtered
 # v0.7.14: a model whose only endpoint is tool-call-only must not be quoted,
 # even when its model-level parameters include a generation control.
 assert "acme/endpoint-tool-only" not in {c["id"] for c in candidates}
-assert extra_dropped.get("no_baseline_eligible_endpoint") == 1, extra_dropped
+# v0.7.15: an endpoint must advertise both none and auto tool-choice modes;
+# a missing none mode or a missing mode map is not a usable final-answer endpoint.
+assert "acme/endpoint-no-none" not in {c["id"] for c in candidates}
+assert "acme/endpoint-no-modes" not in {c["id"] for c in candidates}
+assert extra_dropped.get("no_baseline_eligible_endpoint") == 3, extra_dropped
 dropped.update(extra_dropped)
 quality_by_id, quality_source_by_id = mc.resolve_quality(
     candidates,
@@ -447,7 +590,7 @@ doc = mc.build_catalog(
 print(json.dumps(doc))
 `
 
-test("offline build_catalog() with v0.7.3–v0.7.14 features passes validateCatalog, validateStoredCatalog, checkCanary, and score parity", async () => {
+test("offline build_catalog() with v0.7.3–v0.7.16 features passes validateCatalog, validateStoredCatalog, checkCanary, and score parity", async () => {
   const { code, stdout, stderr } = await runPythonOffline(OFFLINE_BUILD_CATALOG_PY)
   expect(code, stderr).toBe(0)
 
@@ -458,7 +601,7 @@ test("offline build_catalog() with v0.7.3–v0.7.14 features passes validateCata
   }
   expect(emitted.schema_version).toBe(6)
 
-  // Verify the v0.7.3–v0.7.14 fields were actually produced by the vendored script.
+  // Verify the v0.7.3–v0.7.16 fields were actually produced by the vendored script.
   const scored = emitted.models.find((m) => m.id === "acme/reasoner-pro")
   const unlabeled = emitted.models.find((m) => m.id === "z-ai/glm-unlabeled")
   expect(scored).toBeDefined()
@@ -484,11 +627,16 @@ test("offline build_catalog() with v0.7.3–v0.7.14 features passes validateCata
     price: ["acme/tool-only", "z-ai/glm-unlabeled", "acme/reasoner-pro"],
     quality: ["acme/tool-only", "acme/reasoner-pro", "z-ai/glm-unlabeled"],
   }
-  expect(scored?.max_output_tokens).toBe(65536)
+  // The baseline endpoint's 49152 must override model-level 32768 and Acme's 65536.
+  expect(scored?.max_output_tokens).toBe(49152)
   expect(scored?.input_modalities).toEqual(["text", "image"])
   expect(scored?.pricing.input_cache_read_per_1m).toBeTypeOf("number")
   expect(scored?.pricing.base.input_cache_read_per_1m).toBeTypeOf("number")
   expect(scored?.pricing.tiers[0].input_cache_read_per_1m).toBeTypeOf("number")
+  // v0.7.16: the quoted endpoint's precision (OpenInference/fp16) differs from
+  // the maker's model-level default (Acme/fp8); the catalog now publishes both.
+  expect(scored?.baseline_precision).toBe("fp16")
+  expect(scored?.default_precision).toBe("fp8")
   expect(scored?.reasoning.mandatory).toBe(true)
   expect(scored?.reasoning.preferred_effort).toBe("max")
   expect(scored?.reasoning.effort_basis).toBe("measured")
@@ -498,6 +646,8 @@ test("offline build_catalog() with v0.7.3–v0.7.14 features passes validateCata
 
   expect(unlabeled?.quality).toBe(44.5)
   expect(unlabeled?.quality_effort).toBeNull()
+  expect(unlabeled?.baseline_precision).toBe("fp8")
+  expect(unlabeled?.default_precision).toBe("fp8")
   expect(unlabeled?.reasoning.preferred_effort).toBe("high")
   expect(unlabeled?.reasoning.effort_basis).toBe("unlabeled")
   expect(unlabeled?.reasoning.highest_supported).toBe("high")
@@ -521,6 +671,16 @@ test("offline build_catalog() with v0.7.3–v0.7.14 features passes validateCata
   const guardById = new Map(checked.catalog.models.map((model) => [model.id, model]))
   expect(isTextGenerationCapable(guardById.get("acme/reasoner-pro")!)).toBe(true)
   expect(isTextGenerationCapable(guardById.get("acme/tool-only")!)).toBe(false)
+
+  // The emitted document keeps model-level default_precision and a real
+  // steering block (the sub-default partner endpoint is ignored); the v0.7.16
+  // baseline_precision stays upstream-only because the plugin does not project it.
+  const projectedScored = guardById.get("acme/reasoner-pro")!
+  expect(projectedScored.defaultPrecision).toBe("fp8")
+  expect("baselinePrecision" in projectedScored).toBe(false)
+  expect(projectedScored.steering?.order).toContain("open-inference/fp16")
+  expect(projectedScored.steering?.ignore).toContain("partner/fp4")
+  expect(guardById.get("z-ai/glm-unlabeled")?.steering).toBeUndefined()
 
   // projectReasoning strips display-only aa_unlabeled; round-trip through JSON storage stays lossless.
   expect("aa_unlabeled" in (checked.catalog.models[0]?.reasoning ?? {})).toBe(false)

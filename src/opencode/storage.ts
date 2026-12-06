@@ -54,12 +54,14 @@ export async function writeRecord(
 // a schema-v5 catalog, whose `quality` is the AA index at the OpenRouter
 // default effort; v2 holds schema v6, where `quality` is the index at the best
 // measured selectable depth; v3 adds the per-endpoint `supportedParameters`
-// projection used by the text-generation eligibility guard. The semantics must
-// never mix, so an older record is a cache miss and is re-fetched (pins live
-// under effective-weights keys and are reloaded from storage on each refresh
-// tick for the acquired document's weight bucket, so they survive doc-cache
-// era bumps and source switches).
-export const DOC_CACHE_VERSION = 3
+// projection used by the text-generation eligibility guard; v4 adopts the
+// v0.7.16 vendored catalog pool defaults (scored-only, no `:free`/non-chat/
+// router models) so a pre-upgrade cached pool cannot keep serving them. The
+// semantics must never mix, so an older record is a cache miss and is
+// re-fetched (pins live under effective-weights keys and are reloaded from
+// storage on each refresh tick for the acquired document's weight bucket, so
+// they survive doc-cache era bumps and source switches).
+export const DOC_CACHE_VERSION = 4
 
 export const remoteIdentity = (url: string): string => `remote:${url}`
 // The vendored copy has a fixed identity: its path changes with every install

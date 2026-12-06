@@ -78,7 +78,7 @@ describe("isTextGenerationCapable", () => {
     expect(isTextGenerationCapable(model([ep([])]))).toBe(false)
   })
 
-  test("GENERATION_PARAMETERS matches the vendored v0.7.14 set", () => {
+  test("GENERATION_PARAMETERS matches the vendored v0.7.16 set", () => {
     const text = readFileSync("vendor/model_compare.py", "utf8")
     const match = /TEXT_GENERATION_PARAMETERS = frozenset\(\s*\{([\s\S]*?)\}\s*\)/.exec(text)
     expect(match).not.toBeNull()
