@@ -26,6 +26,15 @@ export const MAX_BUFFER_BYTES = 64 * 1024 * 1024 // 64 MiB
 // interpreter (a stuck version-manager shim) must not stall the refresh tick.
 const PROBE_TIMEOUT_MS = 10_000
 
+// The published catalog (upstream web/publish.py) is built with
+// `--safety-retention google`, while the script's own default is `none`.
+// Pass the publisher's value so a local run's candidate pool and rankings
+// match https://model-compare.dev/catalog.json (and the plugin's remote
+// source). With `none`, Safety-Retention-only models (including Google's
+// Gemini 4 family) drop locally; that smaller pool can change all three
+// rankings (balanced, price, and quality), not only quality.
+export const LOCAL_CATALOG_ARGS = ["--catalog", "--safety-retention", "google"] as const
+
 // Environment variables the script may need beyond HOME and PATH (design
 // §11): its cache location, the AA key, proxy settings in both casings, and
 // custom CA paths. Passed through only when set and non-empty.
@@ -175,7 +184,7 @@ export async function runLocalScript(
 
   let stdout: string
   try {
-    const result = await execFile("python3", ["-I", "-B", resolvedPath, "--catalog"], {
+    const result = await execFile("python3", ["-I", "-B", resolvedPath, ...LOCAL_CATALOG_ARGS], {
       env: scriptEnv(),
       timeout: timeoutMs,
       maxBuffer: MAX_BUFFER_BYTES,

@@ -102,7 +102,9 @@ Configure the plugin under `plugins[].options` in `opencode.jsonc`:
 | `pinDays` | `14` | Days before a pinned pick is re-evaluated from scratch |
 | `minLead` | `0.03` | Score lead (`0`–`1` scale) required to unseat a pinned pick early |
 | `catalogURL` | `https://model-compare.dev/catalog.json` | Public HTTPS URL for `remote` (and `auto` fallback; rejects embedded credentials and loopback/private/link-local literal hosts and redirect targets, not DNS-resolved private addresses); point this only at a source you trust |
-| `scriptPath` | vendored copy | Regular-file path override for testing a local `model_compare.py`; **executes local Python code** (`python3 -I -B <path> --catalog`) in both `auto` and `local` modes — point this only at a trusted script |
+| `scriptPath` | vendored copy | Regular-file path override for testing a local `model_compare.py`; **executes local Python code** (`python3 -I -B <path> --catalog --safety-retention google`) in both `auto` and `local` modes — point this only at a trusted script |
+
+Local catalog runs always pass `--safety-retention google`, matching what model-compare.dev publishes with. The vendored CLI's own default is `none`, which drops Safety-Retention-only models (including Google's Gemini 4 family); that smaller candidate pool can change all three rankings (`balanced`, `price`, and `quality`), not only `quality`, relative to the published site and the `remote` source. This parity is intentional and not configurable. A `scriptPath` pointing at a CLI that predates `--safety-retention` (before upstream v0.7.12) fails the local run, so `auto` falls back to `remote` and `local` falls back to stored pins or `options.fallback`.
 
 To avoid constant model churn as prices twitch, each priority pins its chosen model and switches early only if the model disappears, becomes unrunnable, or trails a newcomer by at least `minLead`. Invalid option values log a warning and fall back to their defaults without breaking setup.
 

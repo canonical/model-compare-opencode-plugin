@@ -332,6 +332,30 @@ describe("runLocalScript", () => {
     }
   })
 
+  test("passes --safety-retention google so local rankings match the published catalog", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "local-source-safety-"))
+    try {
+      const argvFile = join(dir, "argv.json")
+      const stub = join(dir, "stub.py")
+      writeFileSync(
+        stub,
+        [
+          "import json, sys",
+          `open(${JSON.stringify(argvFile)}, "w").write(json.dumps(sys.argv[1:]))`,
+          "json.dump({'schema_version': 6, 'generated_at': '2026-10-09T00:00:00+00:00', 'models': []}, sys.stdout)",
+        ].join("\n") + "\n",
+      )
+      await runLocalScript(stub)
+      expect(JSON.parse(readFileSync(argvFile, "utf8"))).toEqual([
+        "--catalog",
+        "--safety-retention",
+        "google",
+      ])
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
   test("propagates AbortSignal to execFile so an aborted local run terminates promptly (#4)", async () => {
     const controller = new AbortController()
     const started = Date.now()

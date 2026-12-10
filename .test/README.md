@@ -69,8 +69,9 @@ and failure reasons.
 - `/model-compare` prints the ranking report
 - The footer shows `MC: …` while a session is open
 
-Data comes from the vendored CLI (`source: auto`); the fallback model is
-`openrouter/z-ai/glm-5.3-flash`.
+Data comes from the vendored CLI (`source: auto`), run with
+`--safety-retention google` to match the published catalog; the fallback model
+is `openrouter/z-ai/glm-5.3-flash`.
 
 Source edits need an OpenCode restart to take effect (the directory has no
 `package.json`, so the plugin watcher does not watch it).

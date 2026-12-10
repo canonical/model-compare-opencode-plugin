@@ -24,7 +24,7 @@ jobs:
         with:
           node-version: 20
       - name: Generate the catalog from live upstream data
-        run: python3 vendor/model_compare.py --catalog > catalog.json
+        run: python3 vendor/model_compare.py --catalog --safety-retention google > catalog.json
       - name: Assert the catalog contract
         run: node scripts/canary-check.mjs catalog.json
       - name: Upload the catalog snapshot
