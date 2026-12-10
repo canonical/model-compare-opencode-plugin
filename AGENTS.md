@@ -98,6 +98,11 @@ When a refresh flips a pick, OpenCode reloads its provider, model, and agent reg
 Check the host behavior first. The plugin relies on documented `context.*` APIs and the `http.request` and `http.response` hooks, and it works around known host issues rather than patching internals. Search the OpenCode repository for the symptom, then reproduce without the plugin. Upstream bug #57771 is already handled by the masked-switch dialog.
 
 
+### Dependabot alerts are development-only
+
+Dependabot can report dozens of alerts against `package-lock.json`. Check `dependency.scope` and `relationship` first: they are transitive development dependencies of the pinned OpenCode SDK and OpenTUI stack, not the published plugin. The package has no runtime dependencies, `npm audit --omit=dev` is clean, and the vulnerable code is not part of the plugin's build or test path. The critical `cross-spawn` advisory is Windows-only, while CI and development here run on Linux. Do not add `overrides` to force `tar`, `glob`, or `minimatch` to fixed majors; npm's own tooling still pins the vulnerable ranges. Re-check when the OpenCode host generation changes.
+
+
 ## Routine workflows
 
 
