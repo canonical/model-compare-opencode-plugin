@@ -14,7 +14,7 @@ import { effectiveWeights, overallScore, rankModels } from "../../src/core/rank"
 import { reasoningEffortFor } from "../../src/core/steering"
 import { formatReport, reportEntries } from "../../src/opencode/commands"
 import type { Catalog, Priority } from "../../src/core/types"
-import { scriptEnv } from "../../src/sources/local"
+import { LOCAL_CATALOG_ARGS, scriptEnv } from "../../src/sources/local"
 
 type CanaryResult = { ok: true; models: number } | { ok: false; reason: string }
 
@@ -147,7 +147,11 @@ def forbid_http(*_args, **_kwargs):
     raise AssertionError("unexpected network access during offline build_catalog test")
 mc.http_get = forbid_http
 
-args = mc.parse_args(["--catalog", "--no-cache"])
+local_args = json.loads(${JSON.stringify(JSON.stringify(LOCAL_CATALOG_ARGS))})
+exact_args = mc.parse_args(local_args)
+assert exact_args.catalog is True, exact_args
+assert exact_args.safety_retention == "google", exact_args
+args = mc.parse_args([*local_args, "--no-cache"])
 
 models = [
     {
@@ -274,6 +278,49 @@ models = [
         "pricing": {
             "prompt": "0.000003",
             "completion": "0.000006",
+        },
+    },
+    {
+        "id": "google/gemini-4-sr",
+        "canonical_slug": "google/gemini-4-sr-20261205",
+        "name": "Google: Gemini 4 SR",
+        "created": 1796134400,
+        "context_length": 1048576,
+        "supported_parameters": ["tools", "tool_choice", "reasoning", "temperature"],
+        "architecture": {
+            "modality": "text->text",
+            "input_modalities": ["text"],
+            "output_modalities": ["text"],
+        },
+        "top_provider": {"max_completion_tokens": 65536},
+        "pricing": {
+            "prompt": "0.000001",
+            "completion": "0.000005",
+        },
+        "reasoning": {
+            "default_effort": "medium",
+            "supported_efforts": ["high", "medium", "low"],
+            "default_enabled": True,
+            "mandatory": True,
+            "supports_max_tokens": False,
+        },
+    },
+    {
+        "id": "acme/sr-only",
+        "canonical_slug": "acme/sr-only-20261206",
+        "name": "Acme: SR Only",
+        "created": 1796134500,
+        "context_length": 1000000,
+        "supported_parameters": ["tools", "tool_choice", "temperature"],
+        "architecture": {
+            "modality": "text->text",
+            "input_modalities": ["text"],
+            "output_modalities": ["text"],
+        },
+        "top_provider": {"max_completion_tokens": 32768},
+        "pricing": {
+            "prompt": "0.000001",
+            "completion": "0.000002",
         },
     },
 ]
@@ -479,6 +526,27 @@ endpoint_Payloads = {
             },
         }
     ],
+    "google/gemini-4-sr": [
+        {
+            "provider_name": "Google",
+            "tag": "google-vertex/global",
+            "quantization": None,
+            "context_length": 1048576,
+            "max_completion_tokens": 65536,
+            "status": 0,
+            "supported_parameters": ["tools", "tool_choice", "reasoning_effort", "temperature"],
+            "supports_tool_choice": {
+                "none": True,
+                "auto": True,
+                "required": True,
+                "function": True,
+            },
+            "pricing": {
+                "prompt": "0.000001",
+                "completion": "0.000005",
+            },
+        }
+    ],
 }
 
 mc.fetch_model_endpoints = lambda model_id, _args: mc.parse_endpoints(
@@ -513,12 +581,21 @@ aa_entries = [
         "cost_per_task": 0.42,
         "as_of": "2026-11-02T00:00:00+00:00",
     },
+    {
+        "id": "aa-4",
+        "name": "Gemini 4 SR (high)",
+        "slug": "gemini-4-sr-high",
+        "creator": "google",
+        "index": 52.0,
+        "cost_per_task": 2.1,
+        "as_of": "2026-11-03T00:00:00+00:00",
+    },
 ]
 
 exact, fuzzy = mc.build_aa_lookup(mc.dedupe_aa_entries_by_key(aa_entries))
 depth_lookup = mc.build_aa_depth_lookup(aa_entries)
 unlabeled_lookup = mc.build_aa_unlabeled_lookup(aa_entries)
-zdr_ids = {
+zdr_strict_ids = {
     "acme/reasoner-pro",
     "z-ai/glm-unlabeled",
     "acme/tool-only",
@@ -526,9 +603,29 @@ zdr_ids = {
     "acme/endpoint-no-none",
     "acme/endpoint-no-modes",
 }
+zdr_sr_ids = {
+    "google/gemini-4-sr",
+    "acme/sr-only",
+}
+zdr_ids = zdr_strict_ids | zdr_sr_ids
+zdr_policy = {
+    ("acme/reasoner-pro", "acme/fp8"): {"safety_retention": False},
+    ("acme/reasoner-pro", "open-inference/fp16"): {"safety_retention": False},
+    ("acme/reasoner-pro", "partner/fp4"): {"safety_retention": False},
+    ("z-ai/glm-unlabeled", "z-ai/fp8"): {"safety_retention": False},
+    ("acme/endpoint-tool-only", "tool"): {"safety_retention": False},
+    ("acme/endpoint-no-none", "no-none/fp8"): {"safety_retention": False},
+    ("acme/endpoint-no-modes", "no-modes/fp8"): {"safety_retention": False},
+    ("google/gemini-4-sr", "google-vertex/global"): {"safety_retention": True},
+    ("acme/sr-only", "acme/fp8"): {"safety_retention": True},
+}
 discounts = {}
 aa_by_id = {}
 filtered = []
+
+assert mc.zdr_eligible("google/gemini-4-sr", zdr_ids, zdr_strict_ids, zdr_sr_ids, "none") is False
+assert mc.zdr_eligible("google/gemini-4-sr", zdr_ids, zdr_strict_ids, zdr_sr_ids, "google") is True
+assert mc.zdr_eligible("acme/sr-only", zdr_ids, zdr_strict_ids, zdr_sr_ids, "google") is False
 
 reasoning_by_id = mc.build_reasoning_metadata(models, [])
 candidates, dropped = mc.build_candidates(
@@ -537,13 +634,22 @@ candidates, dropped = mc.build_candidates(
     discounts,
     zdr_ids,
     filtered,
-    zdr_strict_ids=zdr_ids,
+    zdr_strict_ids=zdr_strict_ids,
+    zdr_sr_ids=zdr_sr_ids,
     reasoning_by_id=reasoning_by_id,
 )
+# --safety-retention google admits Google's Safety-Retention-only model while
+# dropping non-Google Safety-Retention-only models.
+assert "google/gemini-4-sr" in {c["id"] for c in candidates}, candidates
+assert "acme/sr-only" not in {c["id"] for c in candidates}, candidates
+assert dropped.get("safety retention") == 1, dropped
 # v0.7.14: a tool-call-only model must not enter the candidate pool.
 assert "acme/tool-only" not in {c["id"] for c in candidates}
 assert dropped.get("text generation") == 1, dropped
-candidates, extra_dropped = mc.apply_endpoint_pricing(candidates, args, filtered)
+candidates, extra_dropped = mc.apply_endpoint_pricing(
+    candidates, args, filtered, zdr_policy=zdr_policy
+)
+assert "google/gemini-4-sr" in {c["id"] for c in candidates}, candidates
 # v0.7.14: a model whose only endpoint is tool-call-only must not be quoted,
 # even when its model-level parameters include a generation control.
 assert "acme/endpoint-tool-only" not in {c["id"] for c in candidates}
@@ -596,16 +702,20 @@ test("offline build_catalog() with v0.7.3–v0.7.16 features passes validateCata
 
   const emitted = JSON.parse(stdout) as {
     schema_version: number
+    parameters?: { allow_safety_retention?: string }
     models: Array<Record<string, any>>
     rankings?: Record<string, string[]>
   }
   expect(emitted.schema_version).toBe(6)
+  expect(emitted.parameters?.allow_safety_retention).toBe("google")
 
   // Verify the v0.7.3–v0.7.16 fields were actually produced by the vendored script.
   const scored = emitted.models.find((m) => m.id === "acme/reasoner-pro")
   const unlabeled = emitted.models.find((m) => m.id === "z-ai/glm-unlabeled")
+  const googleSr = emitted.models.find((m) => m.id === "google/gemini-4-sr")
   expect(scored).toBeDefined()
   expect(unlabeled).toBeDefined()
+  expect(googleSr).toBeDefined()
   if (unlabeled === undefined) return
 
   // A vendor-shaped catalog can contain a tool-call-only model: the vendor's
@@ -623,9 +733,9 @@ test("offline build_catalog() with v0.7.3–v0.7.16 features passes validateCata
   ]
   emitted.models.push(toolOnly)
   emitted.rankings = {
-    balanced: ["acme/tool-only", "acme/reasoner-pro", "z-ai/glm-unlabeled"],
-    price: ["acme/tool-only", "z-ai/glm-unlabeled", "acme/reasoner-pro"],
-    quality: ["acme/tool-only", "acme/reasoner-pro", "z-ai/glm-unlabeled"],
+    balanced: ["acme/tool-only", ...(emitted.rankings?.balanced ?? [])],
+    price: ["acme/tool-only", ...(emitted.rankings?.price ?? [])],
+    quality: ["acme/tool-only", ...(emitted.rankings?.quality ?? [])],
   }
   // The baseline endpoint's 49152 must override model-level 32768 and Acme's 65536.
   expect(scored?.max_output_tokens).toBe(49152)
@@ -659,10 +769,20 @@ test("offline build_catalog() with v0.7.3–v0.7.16 features passes validateCata
     as_of: "2026-11-02T00:00:00+00:00",
   })
 
+  expect(googleSr?.zdr).toBe(true)
+  expect(googleSr?.safety_retention).toBe(true)
+  expect(googleSr?.quality).toBe(52.0)
+  expect(googleSr?.quality_effort).toBe("high")
+  expect(googleSr?.default_precision).toBeNull()
+  expect(googleSr?.baseline_precision).toBeNull()
+  expect(googleSr?.endpoints[0]?.quantization).toBeNull()
+  expect(googleSr?.reasoning.preferred_effort).toBe("high")
+  expect(googleSr?.reasoning.effort_basis).toBe("measured")
+
   const { checkCanary } = (await import(
     new URL("../../scripts/canary-check.mjs", import.meta.url).href
   )) as { checkCanary: (doc: unknown) => CanaryResult }
-  expect(checkCanary(emitted)).toEqual({ ok: true, models: 3 })
+  expect(checkCanary(emitted)).toEqual({ ok: true, models: 4 })
 
   const checked = validateCatalog(emitted)
   expect(checked.ok, checked.ok ? "" : checked.reason).toBe(true)
@@ -670,6 +790,7 @@ test("offline build_catalog() with v0.7.3–v0.7.16 features passes validateCata
 
   const guardById = new Map(checked.catalog.models.map((model) => [model.id, model]))
   expect(isTextGenerationCapable(guardById.get("acme/reasoner-pro")!)).toBe(true)
+  expect(isTextGenerationCapable(guardById.get("google/gemini-4-sr")!)).toBe(true)
   expect(isTextGenerationCapable(guardById.get("acme/tool-only")!)).toBe(false)
 
   // The emitted document keeps model-level default_precision and a real
@@ -708,6 +829,15 @@ test("offline build_catalog() with v0.7.3–v0.7.16 features passes validateCata
       byId,
     ),
   ).toBe("high")
+  expect(
+    reasoningEffortFor(
+      { providerID: "openrouter", id: "model-compare/balanced" },
+      undefined,
+      "google/gemini-4-sr",
+      { balanced: { id: "google/gemini-4-sr", fromFallback: false } },
+      byId,
+    ),
+  ).toBe("high")
 
   const ranks = {
     balanced: rankModels(checked.catalog, "balanced").ids,
@@ -716,6 +846,7 @@ test("offline build_catalog() with v0.7.3–v0.7.16 features passes validateCata
   }
   for (const priority of PRIORITIES) {
     expect(ranks[priority]).not.toContain("acme/tool-only")
+    expect(ranks[priority]).toContain("google/gemini-4-sr")
   }
   const sourced = { doc: checked.catalog, acquiredAt: Date.now() }
   expect(formatReport(sourced, ranks)).toContain("z-ai/glm-unlabeled")

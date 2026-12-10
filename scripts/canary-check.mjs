@@ -1,7 +1,8 @@
 // scripts/canary-check.mjs — nightly canary over the vendored script's output
 // (plan Task 15, Step 2).
 //
-// Reads the catalog JSON that `python3 vendor/model_compare.py --catalog`
+// Reads the catalog JSON that
+// `python3 vendor/model_compare.py --catalog --safety-retention google`
 // emits against live upstream data and asserts the contract the plugin
 // depends on (design §5):
 //   - schema_version is exactly 6 (upstream's contract since v0.7.0, where
