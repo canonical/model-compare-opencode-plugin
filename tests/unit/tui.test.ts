@@ -16,6 +16,7 @@
 // layer's commands, and assertions go to the host calls the plugin makes
 // (session.create/switchModel/command, router.navigate, toasts, dialogs).
 import { createRoot, createSignal, onCleanup } from "solid-js"
+import { RGBA, TextAttributes, type ColorInput } from "@opentui/core"
 import { afterEach, describe, expect, test, vi } from "vitest"
 import { ModelCompare } from "../../src/rpc"
 import { aliasId, useBestNotice, useBestRefusal } from "../../src/opencode/usebest"
@@ -126,9 +127,25 @@ const def = tuiPlugin as unknown as TuiDef
 // A command as the keymap layer's factory reports it: id plus run.
 type Command = { id: string; run: (input?: unknown) => unknown }
 
+type MockTheme = {
+  text: {
+    base: ColorInput
+    muted: ColorInput
+    action: { primary: { focused: ColorInput }; secondary: { focused: ColorInput } }
+    formfield: { focused: ColorInput }
+  }
+  hue: { accent: { 200: ColorInput } }
+  background: { action: { primary: { focused: ColorInput } } }
+}
+
 // The theme slice showListDialog reads when it opens a dialog.
-const THEME = {
-  text: { base: "base", muted: "muted", action: { primary: { focused: "hi-fg" } } },
+const THEME: MockTheme = {
+  text: {
+    base: "base",
+    muted: "muted",
+    action: { primary: { focused: "hi-fg" }, secondary: { focused: "secondary-fg" } },
+    formfield: { focused: "cursor-bar" },
+  },
   hue: { accent: { 200: "accent" } },
   background: { action: { primary: { focused: "hi-bg" } } },
 }
@@ -2691,8 +2708,8 @@ describe("the report table's columns", () => {
   })
 
   test("the header line fits the dialog budget in both layouts", async () => {
-    // Medium (default 80-col terminal): the header includes the 3-space indent
-    // and must fit the 58-column scrollbox content (60-wide dialog − 2 insets).
+    // Medium (default 80-col terminal): the header includes the 4-space left
+    // gutter/inset and must fit inside the 60-wide dialog (4 + 52 = 56).
     active = await activate()
     active.reportPayload.age = "1h"
     active.reportPayload.entries = ENTRIES
@@ -2704,7 +2721,8 @@ describe("the report table's columns", () => {
     expect(mediumHeader).toBeDefined()
     expect(strWidth(mediumHeader!)).toBeLessThanOrEqual(58)
 
-    // Large (120-col terminal): the 88-wide dialog leaves 86 columns of content.
+    // Large (120-col terminal): the 88-wide dialog leaves an 80-column content
+    // budget, plus the 4-space left gutter/inset = 84 columns.
     const harness = makeHarness()
     harness.ctx.renderer.width = 120
     active = await activate(harness)
@@ -3181,6 +3199,357 @@ describe("the report dialog footer", () => {
 })
 
 // ---- dialog presentation and viewport fitting (the palette's behavior) -----
+
+// ---- the list dialogs' cursor styling ---------------------------------------
+// The host's native select rows (the default new-designs look): a 1-cell
+// gutter holds the ┃ bar in the formfield focus color at the row's left edge;
+// the active row is NOT bold; and secondary right-hand columns use the
+// secondary action color while active (muted otherwise). The plugin's list
+// dialogs follow the same theme tokens instead of hard-coding old look rules.
+describe("the list dialogs' cursor styling", () => {
+  function descend(node: FakeNode): FakeNode[] {
+    const out: FakeNode[] = []
+    const walk = (n: FakeNode): void => {
+      out.push(n)
+      for (const child of n.children) walk(child)
+    }
+    walk(node)
+    return out
+  }
+
+  function activeRow(tree: FakeNode): { row: FakeNode; wrapper: FakeNode } {
+    let match: { row: FakeNode; wrapper: FakeNode } | undefined
+    const walk = (n: FakeNode, parent?: FakeNode): void => {
+      if (match !== undefined) return
+      if (n.tag === "box" && n.props.backgroundColor === "hi-bg" && parent !== undefined) {
+        match = { row: n, wrapper: parent }
+        return
+      }
+      for (const child of n.children) walk(child, n)
+    }
+    walk(tree)
+    if (match === undefined) throw new Error("the dialog has no active row")
+    return match
+  }
+
+  test("the cursor row has a highlight-color bar in the left gutter", async () => {
+    active = await activate()
+    await active.command("model-compare.picks").run()
+    await drain()
+    const { tree, scrollbox } = renderDialog(active)
+    const { row, wrapper } = activeRow(tree)
+
+    expect(wrapper.tag).toBe("box")
+    expect(wrapper.props.flexDirection).toBe("row")
+    const gutter = wrapper.children[0]!
+    expect(gutter.tag).toBe("text")
+    expect(gutter.props.width).toBe(1)
+    expect(gutter.props.fg).toBe("cursor-bar")
+    expect(treeTexts(gutter)).toEqual(["┃"])
+    // Rows run edge to edge under the gutter; the row box provides the text inset.
+    expect(scrollbox.props.paddingLeft ?? 0).toBe(0)
+    expect(scrollbox.props.paddingRight ?? 0).toBe(0)
+    expect(row.props.paddingLeft).toBe(3)
+    expect(row.props.paddingRight).toBe(4)
+  })
+
+  test("the cursor row is not bold in the picks dialog", async () => {
+    active = await activate()
+    await active.command("model-compare.picks").run()
+    await drain()
+    const { row } = activeRow(renderDialog(active).tree)
+    const bold = descend(row).filter(
+      (n) => n.tag === "b" || n.props.attributes === TextAttributes.BOLD,
+    )
+    expect(bold).toEqual([])
+  })
+
+  test("the report cursor row is not bold and its right-aligned columns use the secondary action color", async () => {
+    active = await activate()
+    active.reportPayload.age = "1h"
+    active.reportPayload.entries = ENTRIES
+    await active.command("model-compare.report").run()
+    await drain()
+    const { tree } = renderDialog(active)
+    const { row } = activeRow(tree)
+    const nodes = descend(row)
+
+    expect(
+      nodes.some((n) => n.tag === "b" || n.props.attributes === TextAttributes.BOLD),
+    ).toBe(false)
+    const activeColumns = nodes.find(
+      (n) => n.tag === "span" && treeTexts(n).join("").includes("$1/$2"),
+    )
+    expect((activeColumns?.props.style as { fg?: string } | undefined)?.fg).toBe("secondary-fg")
+
+    const inactiveColumns = descend(tree).find(
+      (n) => n.tag === "span" && treeTexts(n).join("").includes("$3/$4"),
+    )
+    expect((inactiveColumns?.props.style as { fg?: string } | undefined)?.fg).toBe("muted")
+  })
+
+  function rowWrappers(scrollbox: FakeNode): FakeNode[] {
+    return scrollbox.children.filter(
+      (child) => child.tag === "box" && child.props.flexDirection === "row",
+    )
+  }
+
+  test("the report dialog cursor row has a highlight-color bar and inactive rows render blank gutters", async () => {
+    active = await activate()
+    active.reportPayload.age = "1h"
+    active.reportPayload.entries = ENTRIES
+    await active.command("model-compare.report").run()
+    await drain()
+
+    const { scrollbox } = renderDialog(active)
+    const wrappers = rowWrappers(scrollbox)
+    expect(wrappers).toHaveLength(3)
+
+    // Active row (entry 0, current: true)
+    const activeGutter = wrappers[0]!.children[0]!
+    const activeBox = wrappers[0]!.children[1]!
+    expect(activeGutter.tag).toBe("text")
+    expect(activeGutter.props.width).toBe(1)
+    expect(activeGutter.props.flexShrink).toBe(0)
+    expect(activeGutter.props.fg).toBe("cursor-bar")
+    expect(treeTexts(activeGutter)).toEqual(["┃"])
+    expect(activeBox.props.backgroundColor).toBe("hi-bg")
+
+    // Inactive rows (entries 1 and 2) render a single blank space and transparent background.
+    for (const wrapper of wrappers.slice(1)) {
+      const gutter = wrapper.children[0]!
+      const rowBox = wrapper.children[1]!
+      expect(gutter.tag).toBe("text")
+      expect(gutter.props.width).toBe(1)
+      expect(gutter.props.flexShrink).toBe(0)
+      expect(treeTexts(gutter)).toEqual([" "])
+      expect(rowBox.props.backgroundColor).not.toBe("hi-bg")
+      expect((rowBox.props.backgroundColor as RGBA).equals(RGBA.fromInts(0, 0, 0, 0))).toBe(true)
+    }
+
+    // Also verify picks dialog inactive rows render blank gutters without hi-bg.
+    active.closes.at(-1)!()
+    await drain()
+    await active.command("model-compare.picks").run()
+    await drain()
+    const picksWrappers = rowWrappers(renderDialog(active).scrollbox)
+    expect(picksWrappers).toHaveLength(3)
+    expect(treeTexts(picksWrappers[0]!.children[0]!)).toEqual(["┃"])
+    for (const wrapper of picksWrappers.slice(1)) {
+      expect(treeTexts(wrapper.children[0]!)).toEqual([" "])
+      expect(wrapper.children[1]!.props.backgroundColor).not.toBe("hi-bg")
+    }
+  })
+
+  test("moving the cursor transfers the gutter bar and active secondary-fg columns to the newly selected row", async () => {
+    active = await activate()
+    active.reportPayload.age = "1h"
+    active.reportPayload.entries = ENTRIES
+    await active.command("model-compare.report").run()
+    await drain()
+
+    const modal = await active.modalCommands()
+    const down = modal?.find((item) => item.id === "model-compare.list.down")
+    expect(down).toBeDefined()
+    down!.run()
+
+    const { scrollbox } = renderDialog(active)
+    const wrappers = rowWrappers(scrollbox)
+    expect(wrappers).toHaveLength(3)
+
+    // Row 0 (acme/alpha, $1/$2) is now inactive.
+    expect(treeTexts(wrappers[0]!.children[0]!)).toEqual([" "])
+    expect(wrappers[0]!.children[1]!.props.backgroundColor).not.toBe("hi-bg")
+    const row0Cols = descend(wrappers[0]!).find(
+      (n) => n.tag === "span" && treeTexts(n).join("").includes("$1/$2"),
+    )
+    expect((row0Cols?.props.style as { fg?: ColorInput } | undefined)?.fg).toBe("muted")
+
+    // Row 1 (acme/beta, $3/$4) is now active with the ┃ bar and secondary-fg columns.
+    expect(treeTexts(wrappers[1]!.children[0]!)).toEqual(["┃"])
+    expect(wrappers[1]!.children[1]!.props.backgroundColor).toBe("hi-bg")
+    const row1Cols = descend(wrappers[1]!).find(
+      (n) => n.tag === "span" && treeTexts(n).join("").includes("$3/$4"),
+    )
+    expect((row1Cols?.props.style as { fg?: ColorInput } | undefined)?.fg).toBe("secondary-fg")
+  })
+
+  test("falls back to primary focused color for active columns when secondary.focused equals muted (legacy themes)", async () => {
+    // 1. String-based theme mock: secondary.focused === muted without RGBA.equals must not throw.
+    const harnessStr = makeHarness()
+    harnessStr.ctx.theme.surface.mockReturnValue({
+      ...THEME,
+      text: {
+        ...THEME.text,
+        muted: "muted",
+        action: { primary: { focused: "hi-fg" }, secondary: { focused: "muted" } },
+      },
+    })
+    active = await activate(harnessStr)
+    active.reportPayload.age = "1h"
+    active.reportPayload.entries = ENTRIES
+    await active.command("model-compare.report").run()
+    await drain()
+
+    let tree = renderDialog(active).tree
+    let activeCols = descend(activeRow(tree).row).find(
+      (n) => n.tag === "span" && treeTexts(n).join("").includes("$1/$2"),
+    )
+    expect((activeCols?.props.style as { fg?: ColorInput } | undefined)?.fg).toBe("hi-fg")
+    let inactiveCols = descend(tree).find(
+      (n) => n.tag === "span" && treeTexts(n).join("").includes("$3/$4"),
+    )
+    expect((inactiveCols?.props.style as { fg?: ColorInput } | undefined)?.fg).toBe("muted")
+    active.closes.at(-1)!()
+    await active.cleanup()
+    active.disposeRender()
+    active = undefined
+
+    // 2. Real RGBA instances: distinct objects representing the same muted color (via .equals).
+    const rgbaMuted = RGBA.fromHex("#808080")
+    const rgbaSecondarySame = RGBA.fromHex("#808080")
+    const rgbaHiFg = RGBA.fromHex("#ffffff")
+    const harnessRgbaSame = makeHarness()
+    harnessRgbaSame.ctx.theme.surface.mockReturnValue({
+      text: {
+        base: RGBA.fromHex("#eeeeee"),
+        muted: rgbaMuted,
+        action: {
+          primary: { focused: rgbaHiFg },
+          secondary: { focused: rgbaSecondarySame },
+        },
+        formfield: { focused: RGBA.fromHex("#00aaff") },
+      },
+      hue: { accent: { 200: RGBA.fromHex("#ffaa00") } },
+      background: { action: { primary: { focused: "hi-bg" } } },
+    })
+    active = await activate(harnessRgbaSame)
+    active.reportPayload.age = "1h"
+    active.reportPayload.entries = ENTRIES
+    await active.command("model-compare.report").run()
+    await drain()
+
+    tree = renderDialog(active).tree
+    activeCols = descend(activeRow(tree).row).find(
+      (n) => n.tag === "span" && treeTexts(n).join("").includes("$1/$2"),
+    )
+    expect((activeCols?.props.style as { fg?: ColorInput } | undefined)?.fg).toBe(rgbaHiFg)
+    inactiveCols = descend(tree).find(
+      (n) => n.tag === "span" && treeTexts(n).join("").includes("$3/$4"),
+    )
+    expect((inactiveCols?.props.style as { fg?: ColorInput } | undefined)?.fg).toBe(rgbaMuted)
+    active.closes.at(-1)!()
+    await active.cleanup()
+    active.disposeRender()
+    active = undefined
+
+    // 3. Real RGBA instances: distinguishable secondary.focused stays secondary.focused.
+    const rgbaSecondaryDistinct = RGBA.fromHex("#56b6c2")
+    const harnessRgbaDistinct = makeHarness()
+    harnessRgbaDistinct.ctx.theme.surface.mockReturnValue({
+      text: {
+        base: RGBA.fromHex("#eeeeee"),
+        muted: rgbaMuted,
+        action: {
+          primary: { focused: rgbaHiFg },
+          secondary: { focused: rgbaSecondaryDistinct },
+        },
+        formfield: { focused: RGBA.fromHex("#00aaff") },
+      },
+      hue: { accent: { 200: RGBA.fromHex("#ffaa00") } },
+      background: { action: { primary: { focused: "hi-bg" } } },
+    })
+    active = await activate(harnessRgbaDistinct)
+    active.reportPayload.age = "1h"
+    active.reportPayload.entries = ENTRIES
+    await active.command("model-compare.report").run()
+    await drain()
+
+    tree = renderDialog(active).tree
+    activeCols = descend(activeRow(tree).row).find(
+      (n) => n.tag === "span" && treeTexts(n).join("").includes("$1/$2"),
+    )
+    expect((activeCols?.props.style as { fg?: ColorInput } | undefined)?.fg).toBe(
+      rgbaSecondaryDistinct,
+    )
+  })
+
+  test("dialog titles omit BOLD while report section headings stay bold", async () => {
+    active = await activate()
+    await active.command("model-compare.picks").run()
+    await drain()
+    const picksTree = renderDialog(active).tree
+    const picksTitle = picksTree.children[0]!.children[0]!
+    expect(treeTexts(picksTitle)).toEqual(["Model Compare — current picks"])
+    expect(picksTitle.props.attributes).toBeUndefined()
+    active.closes.at(-1)!()
+    await drain()
+
+    active.reportPayload.age = "1h"
+    active.reportPayload.entries = ENTRIES
+    await active.command("model-compare.report").run()
+    await drain()
+    const reportTree = renderDialog(active).tree
+    const reportTitle = reportTree.children[0]!.children[0]!
+    expect(treeTexts(reportTitle)).toEqual(["Model Compare — top 5 (data age: 1h)"])
+    expect(reportTitle.props.attributes).toBeUndefined()
+
+    const headings = descend(reportTree).filter(
+      (n) => n.tag === "text" && (treeTexts(n)[0] === "balanced" || treeTexts(n)[0] === "quality"),
+    )
+    expect(headings).toHaveLength(2)
+    for (const heading of headings) {
+      expect(heading.props.fg).toBe("accent")
+      expect(heading.props.attributes).toBe(TextAttributes.BOLD)
+    }
+    active.closes.at(-1)!()
+    await active.cleanup()
+    active.disposeRender()
+    active = undefined
+
+    active = await activate(maskedSwitchHarness())
+    await active.command("model-compare.use-best").run()
+    await drain()
+    const warningTitle = warningView(active).tree.children[0]!.children[0]!
+    expect(treeTexts(warningTitle)).toEqual(["Model Compare: switch not applied"])
+    expect(warningTitle.props.attributes).toBeUndefined()
+  })
+
+  test("row text elements and report headerLine prevent wrapping and clip overflow", async () => {
+    active = await activate()
+    await active.command("model-compare.picks").run()
+    await drain()
+    const picksScrollbox = renderDialog(active).scrollbox
+    for (const wrapper of rowWrappers(picksScrollbox)) {
+      const rowText = wrapper.children[1]!.children[0]!
+      expect(rowText.tag).toBe("text")
+      expect(rowText.props.wrapMode).toBe("none")
+      expect(rowText.props.overflow).toBe("hidden")
+      expect(rowText.props.flexGrow).toBe(1)
+    }
+    active.closes.at(-1)!()
+    await drain()
+
+    active.reportPayload.age = "1h"
+    active.reportPayload.entries = ENTRIES
+    await active.command("model-compare.report").run()
+    await drain()
+    const reportScrollbox = renderDialog(active).scrollbox
+    const headerLine = reportScrollbox.children[0]!
+    expect(headerLine.tag).toBe("text")
+    expect(headerLine.props.wrapMode).toBe("none")
+    expect(headerLine.props.overflow).toBe("hidden")
+    expect(headerLine.props.flexGrow).toBeUndefined()
+
+    for (const wrapper of rowWrappers(reportScrollbox)) {
+      const rowText = wrapper.children[1]!.children[0]!
+      expect(rowText.tag).toBe("text")
+      expect(rowText.props.wrapMode).toBe("none")
+      expect(rowText.props.overflow).toBe("hidden")
+      expect(rowText.props.flexGrow).toBe(1)
+    }
+  })
+})
 
 describe("dialog presentation and viewport fitting", () => {
   test("the dialogs open centered at the medium size, like the palette", async () => {
@@ -4185,17 +4554,73 @@ describe("narrow-terminal contentW clamping and single-container footer (L5)", (
     active = await activate(harness)
     active.reportPayload.age = "1h"
     active.reportPayload.entries = [
-      { ...ENTRIES[0], id: "acme/very-long-model-name-that-must-truncate-narrow" },
+      {
+        ...ENTRIES[0],
+        id: "acme/very-long-model-name-that-must-truncate-narrow",
+        quality: "100.0",
+        effort: "minimal",
+        effortBasis: "unlabeled",
+        price: "$10.00/100.00",
+      },
     ]
     await active.command("model-compare.report").run()
     await drain()
 
-    const header = treeTexts(renderDialog(active).tree).find(
+    const texts = treeTexts(renderDialog(active).tree)
+    const header = texts.find(
       (text) => text.includes("qual") && text.includes("$ in/out"),
     )
     expect(header).toBeDefined()
-    // Terminal is 50 cols: scrollbox content must fit inside 50 - 2 = 48 cols (instead of 58).
+    // Terminal is 50 cols: host panel cap is 50 - 2 = 48, contentW clamps to 40;
+    // with the 4-space indent the header is 44 cols, inside the 48-col ceiling.
     expect(strWidth(header!)).toBeLessThanOrEqual(48)
+
+    // Full data row: 8-col row chrome (1 gutter + 3 left + 4 right) + label + columns <= 48.
+    const label = texts.find((text) => text.startsWith("1. acme"))
+    const columns = texts.find((text) => text.includes("100.0") && text.includes("minimal~"))
+    expect(label).toBe("1. acme…")
+    expect(columns).toBeDefined()
+    expect(columns).toContain("$10.00/100.00")
+    expect(8 + strWidth(label!) + strWidth(columns!)).toBeLessThanOrEqual(48)
+  })
+
+  test("truncates long picks dialog labels to the medium dialog content budget", async () => {
+    // 1. Default 80-col terminal: medium dialog cap is 60, content budget is 52.
+    const longId = "deepseek/very-long-model-name-that-exceeds-fifty-two-columns"
+    const harness80 = makeHarness()
+    harness80.entries[0]!.name = `Model Compare: balanced → ${longId}`
+    harness80.entries[0]!.modelID = longId
+    active = await activate(harness80)
+    await active.command("model-compare.picks").run()
+    await drain()
+
+    const texts80 = treeTexts(renderDialog(active).tree)
+    const row80 = texts80.find((text) => text.startsWith("balanced → "))
+    expect(row80).toBeDefined()
+    expect(row80!.endsWith("…")).toBe(true)
+    expect(strWidth(row80!)).toBeLessThanOrEqual(52)
+    expect(8 + strWidth(row80!)).toBeLessThanOrEqual(60)
+    active.closes.at(-1)!()
+    await active.cleanup()
+    active.disposeRender()
+    active = undefined
+
+    // 2. Narrow 50-col terminal with wide characters: actual dialog width = 48, content budget = 40.
+    const wideId = "acme/深度深度深度深度深度深度深度深度深度深度"
+    const harness50 = makeHarness()
+    harness50.ctx.renderer.width = 50
+    harness50.entries[0]!.name = `Model Compare: balanced → ${wideId}`
+    harness50.entries[0]!.modelID = wideId
+    active = await activate(harness50)
+    await active.command("model-compare.picks").run()
+    await drain()
+
+    const texts50 = treeTexts(renderDialog(active).tree)
+    const row50 = texts50.find((text) => text.startsWith("balanced → "))
+    expect(row50).toBeDefined()
+    expect(row50!.endsWith("…")).toBe(true)
+    expect(strWidth(row50!)).toBeLessThanOrEqual(40)
+    expect(8 + strWidth(row50!)).toBeLessThanOrEqual(48)
   })
 
   test("renders footer lines and Details inside one column container without extra outer-gap children", async () => {

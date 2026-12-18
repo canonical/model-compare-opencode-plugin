@@ -261,6 +261,41 @@ export function strWidth(value: string): number {
   return width
 }
 
+// Truncates a string to fit `width` terminal columns (strWidth, not string
+// length: a 7-code-point CJK label renders 14 columns wide and would push a row
+// past its budget). Reserves one column for the ellipsis and walks whole code
+// points so wide chars are never cut in half.
+function cell(value: string, width: number): string {
+  if (width <= 0) return ""
+  if (strWidth(value) <= width) return value
+  let used = 0
+  let out = ""
+  for (const char of value) {
+    const w = charWidth(char.codePointAt(0)!)
+    if (used + w > width - 1) break
+    out += char
+    used += w
+  }
+  return `${out}…`
+}
+
+// Safe color equality for theme tokens: OpenCode supplies RGBA instances with
+// `.equals()`, whereas unit-test mocks may supply strings or mixed values.
+function sameColor(a: unknown, b: unknown): boolean {
+  if (a === b) return true
+  if (
+    typeof a === "object" &&
+    a !== null &&
+    typeof (a as { equals?: unknown }).equals === "function" &&
+    typeof b === "object" &&
+    b !== null &&
+    typeof (b as { equals?: unknown }).equals === "function"
+  ) {
+    return Boolean((a as { equals: (other: unknown) => boolean }).equals(b))
+  }
+  return false
+}
+
 // The registry's variant ids for one concrete model, or null when the
 // registry cannot answer: the model is absent from the list (a filtered list
 // says nothing about its variants) or no matching entry carries a variants
@@ -892,11 +927,15 @@ export default Plugin.define({
     // its search flattening (verified against main) does not exist in this
     // build — so three simultaneous cursors move independently. This
     // renderer replaces it: `dialog.show` + our own rows — one cursor,
-    // palette styling (bold title, dim esc, theme action colors on the
-    // selected row). The modal keymap layer cannot be registered from the
-    // render closure (context-less — "Keymap.Provider is missing", the same
-    // trap as setup scope), so the app slot's IN-TREE effect registers it
-    // while `listKeys` is armed, and the host unmounts it with the dialog.
+    // palette styling (dim esc, theme action colors on the selected row).
+    // Its cursor follows the host's default new-designs row: a left gutter
+    // bar in the formfield focus color, no bold on the highlighted label,
+    // and secondary action color on the trailing columns (falling back to
+    // primary focused when secondary resolves to muted in legacy themes). The
+    // modal keymap layer cannot be registered from the render closure (context-less —
+    // "Keymap.Provider is missing", the same trap as setup scope), so the
+    // app slot's IN-TREE effect registers it while `listKeys` is armed, and
+    // the host unmounts it with the dialog.
 
     // The keymap layer hand-off (see showListDialog): set while a list
     // dialog is open, cleared on close; the app slot's in-tree effect maps
@@ -946,6 +985,15 @@ export default Plugin.define({
       const muted = theme.text.muted
       const accent = theme.hue.accent[200]
       const hiFg = theme.text.action.primary.focused
+      // Legacy themes (new-designs off / OpenCode v2.3 migration) resolve
+      // secondary.focused to muted; fall back to primary.focused (hiFg) like the
+      // host does so active right-aligned columns keep contrast against hiBg.
+      const secondaryFocused = theme.text.action.secondary?.focused
+      const secondaryFg =
+        secondaryFocused === undefined || sameColor(secondaryFocused, muted)
+          ? hiFg
+          : secondaryFocused
+      const cursorBarFg = theme.text.formfield.focused
       const hiBg = theme.background.action.primary.focused
       // The native rows' inactive background: explicitly transparent, so the
       // dialog surface shows through.
@@ -1108,9 +1156,7 @@ export default Plugin.define({
           // blank, so our own top padding is 0).
           <box paddingTop={0} paddingBottom={1} gap={1}>
             <box paddingLeft={4} paddingRight={4} flexDirection="row" justifyContent="space-between">
-              <text attributes={TextAttributes.BOLD} fg={base}>
-                {title}
-              </text>
+              <text fg={base}>{title}</text>
               <text fg={muted} onMouseUp={() => close()}>
                 esc
               </text>
@@ -1128,8 +1174,6 @@ export default Plugin.define({
                 terminalSize().height,
                 Math.max(0, footerLines.length - 2),
               )}
-              paddingLeft={1}
-              paddingRight={1}
               scrollbarOptions={{ visible: false }}
             >
               {(() => {
@@ -1138,18 +1182,22 @@ export default Plugin.define({
                   if (row.headerLine !== undefined) {
                     // The table's column header: dim, cursor-skipped, and
                     // directly above the first section (no blank line).
-                    return <text fg={muted}>{row.headerLine}</text>
+                    return (
+                      <text fg={muted} wrapMode="none" overflow="hidden">
+                        {row.headerLine}
+                      </text>
+                    )
                   }
                   if (row.heading !== undefined) {
                     // The palette's heading recipe: accent hue, bold, one
                     // blank line above every heading but the first — the
                     // blank is rowLines' call (the ONE row-height rule the
                     // offsets and the cap share), not a second copy of its
-                    // condition. Flush with the title: 1 (list inset) + 3 = 4.
+                    // condition. Flush with the title at column 4.
                     const paddingTop = rowLines(row, headings) - 1
                     headings += 1
                     return (
-                      <box paddingTop={paddingTop} paddingLeft={3}>
+                      <box paddingTop={paddingTop} paddingLeft={4}>
                         <text fg={accent} attributes={TextAttributes.BOLD}>
                           {row.heading}
                         </text>
@@ -1157,35 +1205,37 @@ export default Plugin.define({
                     )
                   }
                   const active = row.value !== undefined && selectable[cursor()] === row
-                  // The row BOX carries the background: it stretches the
-                  // list's full width, so the cursor is "justified" — from
-                  // the 1-blank left inset to the 1-blank right inset —
-                  // while the text stays at the content indent (4).
                   const nameFg = row.dim === true ? muted : active ? hiFg : base
+                  // Right-aligned columns are secondary text: the theme's
+                  // secondary action color while highlighted, muted otherwise.
+                  const columnsFg = row.dim === true || !active ? muted : secondaryFg
+                  // Rows run edge to edge under a 1-cell gutter holding the
+                  // host's default cursor bar; the row BOX carries the
+                  // background and the text inset, so titles start at column
+                  // 4 while the bar sits at the very left edge.
                   return (
-                    <box
-                      flexDirection="row"
-                      paddingLeft={3}
-                      paddingRight={3}
-                      backgroundColor={active ? hiBg : transparent}
-                    >
-                      {row.columns !== undefined ? (
-                        <text>
-                          <span style={{ fg: nameFg }}>
-                            {active && row.dim !== true ? <b>{row.label}</b> : row.label}
-                          </span>
-                          <span style={{ fg: row.dim === true || !active ? muted : hiFg }}>
-                            {row.columns}
-                          </span>
-                        </text>
-                      ) : (
-                        <text
-                          fg={nameFg}
-                          attributes={active && row.dim !== true ? TextAttributes.BOLD : undefined}
-                        >
-                          {row.label}
-                        </text>
-                      )}
+                    <box flexDirection="row">
+                      <text width={1} flexShrink={0} fg={cursorBarFg}>
+                        {active ? "┃" : " "}
+                      </text>
+                      <box
+                        flexDirection="row"
+                        flexGrow={1}
+                        paddingLeft={3}
+                        paddingRight={4}
+                        backgroundColor={active ? hiBg : transparent}
+                      >
+                        {row.columns !== undefined ? (
+                          <text flexGrow={1} wrapMode="none" overflow="hidden">
+                            <span style={{ fg: nameFg }}>{row.label}</span>
+                            <span style={{ fg: columnsFg }}>{row.columns}</span>
+                          </text>
+                        ) : (
+                          <text flexGrow={1} wrapMode="none" overflow="hidden" fg={nameFg}>
+                            {row.label}
+                          </text>
+                        )}
+                      </box>
                     </box>
                   )
                 })
@@ -1267,9 +1317,7 @@ export default Plugin.define({
         () => (
           <box paddingTop={0} paddingBottom={1} gap={1}>
             <box paddingLeft={4} paddingRight={4} flexDirection="row" justifyContent="space-between">
-              <text attributes={TextAttributes.BOLD} fg={base}>
-                {"Model Compare: switch not applied"}
-              </text>
+              <text fg={base}>{"Model Compare: switch not applied"}</text>
               <text fg={muted} onMouseUp={close}>
                 esc
               </text>
@@ -1340,11 +1388,18 @@ export default Plugin.define({
       ++switchCheckSeq
       setPendingWarning(null)
       const views = aliasesForLocation(targetLocation)
+      // Medium dialog width is capped by the host panel's maxWidth (termW - 2);
+      // 1-cell gutter + 3 left + 4 right row insets leave the content budget.
+      const dialogW = Math.min(60, Math.max(0, terminalSize().width - 2))
+      const contentW = Math.max(0, dialogW - 8)
       const rows: ListRow[] = PRIORITIES.map((priority) => {
         const view = views.find((item) => item.priority === priority)
         const enabled = view !== undefined && view.enabled !== false
         return {
-          label: `${alignedPriority(priority)} → ${enabled ? (pickOf(view!) ?? "unavailable") : "disabled"}`,
+          label: cell(
+            `${alignedPriority(priority)} → ${enabled ? (pickOf(view!) ?? "unavailable") : "disabled"}`,
+            contentW,
+          ),
           value: priority,
           dim: !enabled,
         }
@@ -1407,7 +1462,7 @@ export default Plugin.define({
       // and price. The variant (the catalog's effort) is an inline column after
       // qual, so the table stays readable. No score
       // column — the transcript's text report keeps it. Column widths are clamped
-      // (qual ≤ 5, variant = 7, $ in/out ≤ 13) and oversized cells are truncated
+      // (qual ≤ 5, variant ≤ 8, $ in/out ≤ 13) and oversized cells are truncated
       // to their clamped width, so with the name clamp below the row budget holds
       // even for hostile/absurd column strings: what the clamp guarantees is
       // that a row and the header stay within the dialog's content width
@@ -1431,8 +1486,9 @@ export default Plugin.define({
       // dialog; reopening picks up the new width class.
       const termW = terminalSize().width
       const dialogSize: "medium" | "large" = termW > 96 ? "large" : "medium"
-      const dialogW = Math.min(dialogSize === "large" ? 88 : 60, Math.max(0, termW))
-      // 2 list insets + 6 row insets leave the row content budget.
+      // The host dialog panel caps width at termW - 2 (maxWidth).
+      const dialogW = Math.min(dialogSize === "large" ? 88 : 60, Math.max(0, termW - 2))
+      // A 1-cell gutter + 3 left + 4 right row insets leave the content budget.
       const contentW = Math.max(0, dialogW - 8)
       // Sanitize cell strings at render time (F-20) rather than in
       // toReportEntries so `entry.effort` stays raw for gatewayEffort() below.
@@ -1450,27 +1506,10 @@ export default Plugin.define({
       // The variant column keeps the 7-column status-line width for ordinary
       // efforts and expands to 8 when "minimal~" is present so the assumed-
       // effort marker is never truncated; hostile catalog strings are capped at
-      // 8 display columns (see cell) so they cannot push the row past budget.
+      // 8 display columns (see module-scope cell) so they cannot push the row
+      // past budget.
       const variantW = colW(data.entries.map(effortText), "variant".length, 8)
       const priceW = colW(data.entries.map(priceText), "$ in/out".length, 13)
-      // A cell wider than its clamped column is truncated to fit — measured
-      // in terminal COLUMNS (strWidth), not string length: a 7-code-point
-      // CJK effort label renders 14 columns wide and would push the row
-      // past its budget if length were the measure.
-      const cell = (value: string, width: number): string => {
-        if (strWidth(value) <= width) return value
-        // Reserve one column for the ellipsis; walk whole code points so a
-        // wide char is never cut in half.
-        let used = 0
-        let out = ""
-        for (const char of value) {
-          const w = charWidth(char.codePointAt(0)!)
-          if (used + w > width - 1) break
-          out += char
-          used += w
-        }
-        return `${out}…`
-      }
       // The pads match cell's measure, so a truncated wide cell and its
       // padding land on the same column arithmetic (padEnd keeps the
       // prices' flush right edges — see below).
@@ -1483,8 +1522,9 @@ export default Plugin.define({
       // stays exactly 2 (padStart pushed each value right by its slack).
       // Column caps keep the budget even for hostile strings: 5+8+13 plus
       // the three 2-char gaps = 32, leaving the rest for the name (the name
-      // column shrinks first for real content). The 3-char row indent is part
-      // of the contentW budget (the -8 above), not of `fixed`.
+      // column shrinks first for real content). The 1-cell gutter + 3 left +
+      // 4 right row insets are part of the contentW budget (the -8 above),
+      // not of `fixed`.
       const fixed = 2 + qualW + 2 + variantW + 2 + priceW
       // The name column takes the whole remaining budget, so the table fills
       // the dialog width and the columns sit at the right edge (the row boxes
@@ -1492,7 +1532,7 @@ export default Plugin.define({
       const nameW = Math.max(6, contentW - fixed)
       const trim = (label: string): string => cell(label, nameW)
       const headerLine =
-        "   " +
+        "    " +
         " ".repeat(nameW) +
         "  " +
         "qual".padStart(qualW) +
